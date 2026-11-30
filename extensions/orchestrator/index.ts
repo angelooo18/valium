@@ -151,6 +151,22 @@ export default function orchestrator(pi: ExtensionAPI): void {
 		baselineTools = null;
 		appliedTools = null;
 		lastStatus = "";
+
+		// A resumed session can restore the virtual model while the orchestrator is off.
+		// Leaving it there would route every request to the executor with no plan.
+		const selected = ctx.model;
+		if (
+			getState().phase === "off" &&
+			selected &&
+			selected.provider === cfg.virtual.provider &&
+			selected.id === cfg.virtual.id
+		) {
+			try {
+				await pi.setModel(resolveModel(ctx, cfg.executor.provider, cfg.executor.id));
+			} catch {
+				// the router still falls back to the executor, with a notice below
+			}
+		}
 		refreshStatus(ctx);
 	});
 
@@ -255,8 +271,24 @@ export default function orchestrator(pi: ExtensionAPI): void {
 				persist();
 				if (baselineTools && baselineTools.length > 0) pi.setActiveTools(baselineTools);
 				appliedTools = null;
+
+				// Leave the virtual model as well. `command-code/orchestrator` means "always plan
+				// first"; keeping it selected after disarming would route straight to the executor
+				// with no plan, which is exactly the bypass this command is supposed to remove.
+				let released = false;
+				try {
+					released = await pi.setModel(resolveModel(ctx, cfg.executor.provider, cfg.executor.id));
+				} catch {
+					released = false;
+				}
+
 				refreshStatus(ctx);
-				ctx.ui.notify("orchestrator off. Tool gating released; the session keeps its current model.", "info");
+				ctx.ui.notify(
+					released
+						? `orchestrator off. Tool gating released; switched to ${cfg.executor.provider}/${cfg.executor.id}.`
+						: "orchestrator off. Tool gating released. Switch off the command-code/orchestrator model with /model.",
+					"info",
+				);
 				return;
 			}
 

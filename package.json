@@ -1,6 +1,6 @@
 {
   "name": "valium",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "VALIUM \u2014 one pi package for the whole stack: a phase-routed planner/executor (Command Code), tmux subagents, observational memory, browser, search, permissions, limits, and Mermaid.",
   "type": "module",
   "license": "MIT",
