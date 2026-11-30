@@ -39,6 +39,10 @@ const STATUS_KEY = "orchestrator";
 let cfg: OrchestratorConfig = DEFAULTS;
 /** Tools the session had before we started gating. `null` means "not captured yet". */
 let baselineTools: string[] | null = null;
+/** Signature of the tool set currently applied, so an unchanged set costs nothing. */
+let appliedTools: string | null = null;
+/** Last status line written, so identical status does not redraw the footer every turn. */
+let lastStatus = "";
 
 export default function orchestrator(pi: ExtensionAPI): void {
 	cfg = loadConfig(process.cwd(), false);
@@ -48,6 +52,18 @@ export default function orchestrator(pi: ExtensionAPI): void {
 
 	function persist(): void {
 		pi.appendEntry(STATE_ENTRY, getState());
+	}
+
+	/** Swap the tool set only when the phase changed the set itself. */
+	function applyTools(plannerSide: boolean): void {
+		const base = baselineTools ?? pi.getActiveTools();
+		if (base.length > 0) baselineTools = base;
+		if (base.length === 0) return;
+		const next = plannerSide ? plannerToolSet(cfg, base) : executorToolSet(base);
+		const signature = next.join(",");
+		if (signature === appliedTools) return;
+		appliedTools = signature;
+		pi.setActiveTools(next);
 	}
 
 	function statusText(): string {
@@ -67,7 +83,10 @@ export default function orchestrator(pi: ExtensionAPI): void {
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		try {
-			ctx.ui.setStatus(STATUS_KEY, statusText());
+			const next = statusText();
+			if (next === lastStatus) return;
+			lastStatus = next;
+			ctx.ui.setStatus(STATUS_KEY, next);
 		} catch {
 			// status is cosmetic; never break a turn over it
 		}
@@ -130,6 +149,8 @@ export default function orchestrator(pi: ExtensionAPI): void {
 		clearModelCache();
 		restoreState(entries(ctx));
 		baselineTools = null;
+		appliedTools = null;
+		lastStatus = "";
 		refreshStatus(ctx);
 	});
 
@@ -143,14 +164,7 @@ export default function orchestrator(pi: ExtensionAPI): void {
 		const state = getState();
 		if (state.phase === "off") return;
 
-		const plannerSide = isPlannerPhase(state.phase) || state.phase === "ready";
-		if (baselineTools === null) {
-			const current = pi.getActiveTools();
-			if (current.length > 0) baselineTools = current;
-		}
-		if (baselineTools && baselineTools.length > 0) {
-			pi.setActiveTools(plannerSide ? plannerToolSet(cfg, baselineTools) : executorToolSet(baselineTools));
-		}
+		applyTools(isPlannerPhase(state.phase) || state.phase === "ready");
 
 		const prompt = promptFor(state.phase, state.plan);
 		const options = (event as unknown as { systemPromptOptions?: { sections?: Record<string, string> } })
@@ -240,6 +254,7 @@ export default function orchestrator(pi: ExtensionAPI): void {
 				setState({ phase: "off" });
 				persist();
 				if (baselineTools && baselineTools.length > 0) pi.setActiveTools(baselineTools);
+				appliedTools = null;
 				refreshStatus(ctx);
 				ctx.ui.notify("orchestrator off. Tool gating released; the session keeps its current model.", "info");
 				return;

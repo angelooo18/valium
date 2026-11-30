@@ -10,11 +10,13 @@
  * the Provider API, so pretending otherwise would be worse than saying it plainly.
  *
  * Both tools disappear when the extra is off, and neither adds a dependency.
+ *
+ * There is no second provider: if there is no Command Code key, the tools are simply absent.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { commandCodeKey, loadValiumConfig, resolveWebBackend } from "./valium-config.js";
+import { commandCodeKey, loadValiumConfig, webEnabled } from "./valium-config.js";
 
 const API_BASE = "https://api.commandcode.ai/provider/v1";
 const SEARCH_TIMEOUT_MS = 90_000;
@@ -192,7 +194,7 @@ async function fetchUrl(url: string, signal: AbortSignal | undefined): Promise<R
 }
 
 export default function webExtension(pi: ExtensionAPI): void {
-	if (resolveWebBackend() !== "commandcode") return;
+	if (!webEnabled()) return;
 
 	pi.registerTool({
 		name: "web_search",

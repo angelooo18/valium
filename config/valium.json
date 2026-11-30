@@ -2,7 +2,6 @@
   "extras": {
     "webSearch": {
       "enabled": "auto",
-      "backend": "auto",
       "model": "openai/gpt-5.6-luna"
     },
     "mermaid": false,

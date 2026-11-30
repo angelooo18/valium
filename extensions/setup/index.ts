@@ -21,15 +21,14 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	commandCodeKeyPresent,
-	deepseekKeyPresent,
 	loadValiumConfig,
-	resolveWebBackend,
 	saveValiumConfig,
 	type ExtraName,
 	type ValiumConfig,
+	webEnabled,
 } from "../valium-config.js";
 
-const BASE_AGENTS = ["scout", "worker", "verifier", "vision"] as const;
+const BASE_AGENTS = ["subagent"] as const;
 const EXTRA_AGENTS = ["researcher", "browser"] as const;
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 const BUNDLED_AGENTS = fileURLToPath(new URL("../../agents/", import.meta.url));
@@ -382,37 +381,34 @@ const EXTRA_AGENT: Partial<Record<ExtraName, string>> = {
 function extrasReport(): string {
 	const cfg = loadValiumConfig();
 	const web = cfg.extras.webSearch;
-	const backend = resolveWebBackend();
+	const active = webEnabled();
 	const enabled = (value: boolean | "auto"): string =>
 		value === "auto" ? "auto (on when a key is configured)" : value ? "on" : "off";
 
 	return [
 		"Optional capabilities:",
-		`  web-search  ${enabled(web.enabled)} · backend ${web.backend} · ${backend ? `active: ${backend}` : "inactive"}`,
+		`  web-search  ${enabled(web.enabled)} · ${active ? "active" : "inactive"}`,
 		`              model ${web.model ?? "(not set)"}`,
 		`  mermaid     ${enabled(cfg.extras.mermaid)}`,
 		`  browser     ${enabled(cfg.extras.browser)}`,
 		"",
 		`Command Code key: ${commandCodeKeyPresent() ? "configured" : "missing - /login command-code"}`,
-		`DeepSeek key:     ${deepseekKeyPresent() ? "configured" : "missing"}`,
 		"",
 		"Commands:",
-		"  /valium extras <name> on|off|auto          toggle",
-		"  /valium extras web-search backend <auto|commandcode|deepseek>",
+		"  /valium extras <name> on|off|auto      toggle",
 		"  /valium extras web-search model <provider/id>",
 		"Then /reload.",
 	].join("\n");
 }
 
 /** Agent definitions that only exist while their extra is on. */
-function installExtraAgent(name: string, enable: boolean, backend?: "commandcode" | "deepseek"): void {
+function installExtraAgent(name: string, enable: boolean): void {
 	const target = join(agentDir(), "agents", `${name}.md`);
 	if (!enable) {
 		if (existsSync(target) && isManaged(target)) unlinkSync(target);
 		return;
 	}
-	const variant = name === "researcher" && backend === "deepseek" ? "researcher.deepseek" : name;
-	const source = join(EXTRA_AGENTS_DIR, `${variant}.md`);
+	const source = join(EXTRA_AGENTS_DIR, `${name}.md`);
 	if (!existsSync(source)) return;
 	if (!isManaged(target)) return; // hand-written override wins
 	writeFileAtomic(target, readFileSync(source, "utf-8"));
@@ -437,13 +433,7 @@ async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Pr
 
 	if (name === "webSearch") {
 		const web = cfg.extras.webSearch;
-		if (action === "backend") {
-			if (value !== "auto" && value !== "commandcode" && value !== "deepseek") {
-				ctx.ui.notify("Usage: /valium extras web-search backend <auto|commandcode|deepseek>", "info");
-				return;
-			}
-			web.backend = value;
-		} else if (action === "model") {
+		if (action === "model") {
 			if (!value) {
 				ctx.ui.notify("Usage: /valium extras web-search model <provider/id>", "info");
 				return;
@@ -452,7 +442,7 @@ async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Pr
 		} else if (action === "on" || action === "off" || action === "auto") {
 			web.enabled = action === "auto" ? "auto" : action === "on";
 		} else {
-			ctx.ui.notify(`Usage: /valium extras web-search <on|off|auto|backend|model>\n\n${extrasReport()}`, "info");
+			ctx.ui.notify(`Usage: /valium extras web-search <on|off|auto|model>\n\n${extrasReport()}`, "info");
 			return;
 		}
 	} else if (action === "on" || action === "off") {
@@ -464,9 +454,8 @@ async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Pr
 
 	saveValiumConfig(cfg);
 
-	const backend = resolveWebBackend();
 	if (name === "webSearch") {
-		installExtraAgent("researcher", backend !== null, backend ?? undefined);
+		installExtraAgent("researcher", webEnabled());
 	} else if (name === "browser" && EXTRA_AGENT.browser) {
 		installExtraAgent(EXTRA_AGENT.browser, cfg.extras.browser);
 	}
@@ -479,15 +468,11 @@ async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Pr
 	const enabledNow = name === "webSearch" ? cfg.extras.webSearch.enabled !== false : Boolean(cfg.extras[name]);
 	const needed = enabledNow ? deps[name] : "";
 	const missingKey =
-		name === "webSearch" && enabledNow && resolveWebBackend() === null
-			? "No usable key for this backend. Run /login command-code, or switch with: /valium extras web-search backend deepseek"
-			: "";
+		name === "webSearch" && enabledNow && !webEnabled() ? "No Command Code key. Run /login command-code first." : "";
 
 	ctx.ui.notify(
 		[
-			`${key}: ${
-				name === "webSearch" && (action === "backend" || action === "model") ? `${action} ${value}` : action
-			}`,
+			`${key}: ${name === "webSearch" && action === "model" ? `model ${value}` : action}`,
 			extrasReport(),
 			needed ? `Dependencies (run in the VALIUM package): ${needed}` : "",
 			missingKey,

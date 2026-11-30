@@ -9,31 +9,27 @@
  *
  *   {
  *     "extras": {
- *       "webSearch": { "enabled": "auto", "backend": "auto", "model": "openai/gpt-5.6-luna" },
+ *       "webSearch": { "enabled": "auto", "model": "openai/gpt-5.6-luna" },
  *       "mermaid": false,
  *       "browser": false
  *     },
  *     "subagents": { "maxConcurrent": 4 }
  *   }
  *
- * Web search is Command Code-native by default: it calls the Provider API's OpenAI Responses
- * endpoint with the built-in `web_search` tool, which the docs describe as forwarded to the
- * upstream to accept or refuse. DeepSeek's search API stays available as an alternative
- * backend for people who already pay for it.
+ * Web search is Command Code-native: it calls the Provider API's OpenAI Responses endpoint with
+ * the built-in `web_search` tool, which the docs describe as forwarded to the upstream to accept
+ * or refuse. There is no second provider anywhere in the package.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export type ExtraName = "webSearch" | "mermaid" | "browser";
-export type WebBackend = "auto" | "commandcode" | "deepseek";
-export type ResolvedBackend = "commandcode" | "deepseek" | null;
 
 export interface WebSearchConfig {
-	/** "auto" = on only when a usable key exists. */
+	/** "auto" = on only when a Command Code key exists. */
 	enabled: boolean | "auto";
-	backend: WebBackend;
 	/** Model used for the Command Code search call. */
 	model: string | null;
 }
@@ -53,7 +49,7 @@ export const DEFAULT_WEB_MODEL = "openai/gpt-5.6-luna";
 
 export const DEFAULTS: ValiumConfig = {
 	extras: {
-		webSearch: { enabled: "auto", backend: "auto", model: DEFAULT_WEB_MODEL },
+		webSearch: { enabled: "auto", model: DEFAULT_WEB_MODEL },
 		mermaid: false,
 		browser: false,
 	},
@@ -81,31 +77,35 @@ function readJson(path: string): Record<string, unknown> {
 function parseWebSearch(raw: unknown): WebSearchConfig {
 	const base = DEFAULTS.extras.webSearch;
 	// Accept the older scalar form so an existing valium.json keeps working.
-	if (raw === true) return { ...base, enabled: "auto" };
+	if (raw === true || raw === "auto") return { ...base, enabled: "auto" };
 	if (raw === false) return { ...base, enabled: false };
-	if (raw === "auto" || raw === "commandcode" || raw === "deepseek") {
-		return { ...base, enabled: "auto", backend: raw === "auto" ? "auto" : raw };
-	}
 	if (!raw || typeof raw !== "object") return base;
 
 	const value = raw as Record<string, unknown>;
 	const enabled =
 		value.enabled === true || value.enabled === false || value.enabled === "auto" ? value.enabled : base.enabled;
-	const backend =
-		value.backend === "auto" || value.backend === "commandcode" || value.backend === "deepseek"
-			? value.backend
-			: base.backend;
 	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : base.model;
-	return { enabled, backend, model };
+	return { enabled, model };
 }
 
+let cachedConfig: ValiumConfig | undefined;
+let cachedMtime = -1;
+
+/** Cached by file mtime, so repeated calls cost one stat instead of a read and a parse. */
 export function loadValiumConfig(): ValiumConfig {
+	let mtime = 0;
+	try {
+		mtime = statSync(configPath()).mtimeMs;
+	} catch {
+		mtime = 0;
+	}
+	if (cachedConfig && mtime === cachedMtime) return cachedConfig;
 	const raw = readJson(configPath());
 	const extras = (raw.extras ?? {}) as Record<string, unknown>;
 	const subagents = (raw.subagents ?? {}) as Record<string, unknown>;
 	const maxConcurrent = subagents.maxConcurrent;
 
-	return {
+	const parsed: ValiumConfig = {
 		extras: {
 			webSearch: parseWebSearch(extras.webSearch),
 			mermaid: typeof extras.mermaid === "boolean" ? extras.mermaid : DEFAULTS.extras.mermaid,
@@ -118,6 +118,9 @@ export function loadValiumConfig(): ValiumConfig {
 					: DEFAULTS.subagents.maxConcurrent,
 		},
 	};
+	cachedConfig = parsed;
+	cachedMtime = mtime;
+	return parsed;
 }
 
 export function saveValiumConfig(cfg: ValiumConfig): void {
@@ -126,6 +129,8 @@ export function saveValiumConfig(cfg: ValiumConfig): void {
 	const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
 	writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, "utf-8");
 	renameSync(tmp, path);
+	cachedConfig = cfg;
+	cachedMtime = -1; // force a re-stat on the next read
 }
 
 /** Read a provider credential pi stored through /login. */
@@ -147,26 +152,15 @@ export function commandCodeKey(): string | undefined {
 	return process.env.CMD_API_KEY?.trim() || process.env.COMMAND_CODE_API_KEY?.trim() || authKey("command-code");
 }
 
-export function deepseekKeyPresent(): boolean {
-	if (process.env.DEEPSEEK_API_KEY?.trim()) return true;
-	return Boolean(authKey("deepseek"));
-}
-
-/** Which backend a web call should use right now, or null when web is off. */
-export function resolveWebBackend(): ResolvedBackend {
-	const cfg = loadValiumConfig();
-	const web = cfg.extras.webSearch;
-	if (web.enabled === false) return null;
-	if (web.backend === "commandcode") return commandCodeKeyPresent() ? "commandcode" : null;
-	if (web.backend === "deepseek") return deepseekKeyPresent() ? "deepseek" : null;
-	// auto: Command Code first, DeepSeek as the fallback.
-	if (commandCodeKeyPresent()) return "commandcode";
-	if (deepseekKeyPresent()) return "deepseek";
-	return null;
+/** Whether web search should be active right now. */
+export function webEnabled(): boolean {
+	const web = loadValiumConfig().extras.webSearch;
+	if (web.enabled === false) return false;
+	return commandCodeKeyPresent();
 }
 
 /** Whether a named extra should be active right now. */
 export function isExtraEnabled(name: ExtraName): boolean {
-	if (name === "webSearch") return resolveWebBackend() !== null;
+	if (name === "webSearch") return webEnabled();
 	return loadValiumConfig().extras[name];
 }

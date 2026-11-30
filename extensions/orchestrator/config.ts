@@ -9,7 +9,7 @@
  * The file is re-read when the orchestrator is armed, so tuning does not need a restart.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -79,8 +79,8 @@ export const DEFAULTS: OrchestratorConfig = {
 		"grep",
 		"find",
 		"ls",
-		"deepseek_search",
-		"deepseek_fetch",
+		"web_search",
+		"web_fetch",
 		"render_mermaid",
 		"subagent",
 		"subagents_list",
@@ -175,13 +175,35 @@ function merge(raw: Record<string, unknown>, base: OrchestratorConfig): Orchestr
 	return out;
 }
 
+function mtimeOf(path: string): number {
+	try {
+		return statSync(path).mtimeMs;
+	} catch {
+		return 0;
+	}
+}
+
+let cachedKey = "";
+let cached: OrchestratorConfig | undefined;
+
+/**
+ * Cached by the mtime of both files, so the per-turn cost is two stats instead of two reads,
+ * two parses and two merges.
+ */
 export function loadConfig(cwd: string, trusted: boolean): OrchestratorConfig {
+	const globalPath = join(agentDir(), "orchestrator.json");
+	const projectPath = join(cwd, ".pi", "orchestrator.json");
+	const key = `${cwd}\u0000${trusted ? 1 : 0}\u0000${mtimeOf(globalPath)}\u0000${mtimeOf(projectPath)}`;
+	if (cached && key === cachedKey) return cached;
+
 	let cfg = DEFAULTS;
-	const global = readJson(join(agentDir(), "orchestrator.json"));
+	const global = readJson(globalPath);
 	if (global) cfg = merge(global, cfg);
 	if (trusted) {
-		const project = readJson(join(cwd, ".pi", "orchestrator.json"));
+		const project = readJson(projectPath);
 		if (project) cfg = merge(project, cfg);
 	}
+	cached = cfg;
+	cachedKey = key;
 	return cfg;
 }

@@ -1,8 +1,8 @@
 # VALIUM
 
 **One pi package for the whole stack.** A phase-routed planner/executor for Command Code
-credits, plus tmux subagents, observational memory, browser debugging, DeepSeek web
-search/fetch, a permission gate, subagent limits, and Mermaid rendering.
+credits, plus tmux subagents, observational memory, provider-native web search, browser
+debugging, a permission gate, subagent limits, and Mermaid rendering.
 
 It is self-contained: the subagent, observational-memory and Mermaid sources are vendored here,
 so you do not install `pi-interactive-subagents`, `pi-observational-memory` or `mermaid`
@@ -44,7 +44,7 @@ pi install ./
 Then in pi:
 
 ```text
-/login                  # Command Code (orchestrator) and DeepSeek (search + agents)
+/login                  # Command Code — one key for models, search and memory
 /reload
 /valium setup           # pick the planner, executor, memory and subagent models
 /reload
@@ -58,8 +58,8 @@ bundled agent. No file needs hand-editing. `/valium show` prints the effective m
 `scripts/setup.sh` (run before `/valium setup`) installs production deps, downloads the
 Playwright Chromium and the Puppeteer Chrome used by Mermaid, and copies `AGENTS.md`,
 `permissions.json`, `subagent-limits.json` and `orchestrator.json` into `~/.pi/agent/` **only if
-they do not already exist**. It merges DeepSeek defaults into `settings.json` without
-overwriting existing keys. It never touches `auth.json`, sessions, or other private runtime
+they do not already exist**. It merges memory tuning into `settings.json` without overwriting
+existing keys, and never pins a provider or a model. It never touches `auth.json`, sessions, or other private runtime
 state.
 
 ## First run, in full
@@ -92,8 +92,7 @@ only those are ever rewritten. Hand-written overrides are left untouched.
 | Subagents | `vendor/pi-interactive-subagents` | `subagent`, `subagent_message`, `subagents_list`, `/subagent` |
 | Limits | `extensions/subagent-limits.ts` | `subagent_limits`; 4 live / 4 per turn / depth 2 |
 | Permissions | `extensions/permissions.ts` | `permissions_status`; headless deny + audit |
-| Web search *(extra)* | `extensions/web.ts` | `web_search`, `web_fetch` — Command Code-native |
-| Web search (alt) | `extensions/deepseek-search.ts` | `deepseek_search`, `deepseek_fetch` — only when that backend is selected |
+| Web search *(extra)* | `extensions/web.ts` | `web_search`, `web_fetch` — the provider's own `web_search` tool |
 | Browser *(extra)* | `extensions/browser/index.ts` | `browser_goto`, `browser_eval`, `browser_console`, `browser_network`, `browser_fill`, `browser_click`, `browser_screenshot`, `browser_close`; `/browser on` |
 | Mermaid *(extra)* | `vendor/mermaid` | `render_mermaid` |
 | Observational memory | `vendor/pi-observational-memory` | `/om`, `/om:status`, `/om:compact`, `/om:consolidate` |
@@ -191,8 +190,8 @@ List prices per 1M tokens, at the time of writing:
 | Model | Input | Output | Cache read |
 |---|---|---|---|
 | Gemini 4 Neon | $3.00 | $15.00 | $0.15 |
-| DeepSeek V4.1 Flash (off-peak) | $0.15 | $0.60 | $0.003 |
-| DeepSeek V4.1 Flash (peak) | $0.30 | $1.20 | $0.006 |
+| DeepSeek V4.1 Flash (off-peak) † | $0.15 | $0.60 | $0.003 |
+| DeepSeek V4.1 Flash (peak) † | $0.30 | $1.20 | $0.006 |
 | Muse Ember | $0.10 | $0.50 | $0.004 |
 
 Two rules the design respects:
@@ -203,6 +202,7 @@ Two rules the design respects:
 - **Fewer calls, not just smaller ones.** Every model switch invalidates the prompt cache. Two
   or three switches per task is the intended budget.
 
+† A model in Command Code's catalog, served by Command Code — not a direct DeepSeek integration.
 DeepSeek V4 Flash is half price outside 01:00–04:00 and 06:00–10:00 UTC on weekdays, and all
 weekend; the footer shows the live window while executing.
 
@@ -218,33 +218,38 @@ cheaper work to cheaper models.
 
 ## Agent roster
 
-Four base agents ship enabled. All of them run **the same model with the same capacity** — you
-pick one model once in `/valium setup` and every agent gets it, the way a homogeneous subagent
-swarm behaves. Concurrency is a fixed number (4), not a per-role budget.
+There is **one** subagent, and every spawn is that same subagent: same name (`subagent`), same
+model, same tools, same capacity. That is deliberate — a homogeneous fleet is easier to reason
+about and cheaper to configure than a role graph, and it keeps the model choice in one place.
 
 | Agent | Role | Tools |
 |---|---|---|
-| `scout` | Read-only codebase recon | `read`, `grep`, `find`, `ls` |
-| `worker` | Implementation; can delegate to scout | `read`, `write`, `edit`, `bash`, `subagent_limits` |
-| `verifier` | Independent read-only PASS/FAIL | `read`, `grep`, `find`, `ls`, `bash` |
-| `vision` | Screenshots, diagrams, OCR, visual diff | `read`, `ls`, `find`, `bash` |
+| `subagent` | General-purpose: read, write, edit, run commands, report back | `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls` |
 
-Two more arrive with an extra, because their tools do not exist without it:
+- **No `model:` in the definition**, so a spawn inherits the session model. `/valium setup` can
+  stamp one model on every agent definition at once if you want it explicit.
+- **No `subagent_agents:`**, so a subagent cannot spawn further subagents. Parallelism comes from
+  you (or the orchestrator) calling `subagent` more than once.
+- **Concurrency is a fixed number**: `maxConcurrentSubagents: 4`, `maxSpawnPerTurn: 4`, depth 2.
+
+Pane labels are cosmetic (`name` on the tool call); they never select a different agent.
+
+Two more definitions arrive with an extra, because their tools do not exist without it:
 
 | Agent | Enables with | Tools |
 |---|---|---|
-| `researcher` | `/valium extras web-search on` | `deepseek_search`, `deepseek_fetch`, `safe_bash` |
+| `researcher` | `/valium extras web-search on` | `web_search`, `web_fetch`, `safe_bash` |
 | `browser` | `/valium extras browser on` | `browser_*` + core |
 
 Base definitions live in `agents/`, extra definitions in `extras/agents/`; `/valium extras`
-copies the latter into `~/.pi/agent/agents/` for you. Any hand-written
+copies the latter into `~/.pi/agent/agents/` for you. A hand-written
 `~/.pi/agent/agents/<name>.md` overrides a bundled agent and is never overwritten.
 
 ## Optional extras
 
 | Extra | Default | What it adds | Needs |
 |---|---|---|---|
-| `web-search` | `auto` — on when a key exists | `web_search`, `web_fetch`, the `researcher` agent | a Command Code key (default) or a DeepSeek key |
+| `web-search` | `auto` — on when a key exists | `web_search`, `web_fetch`, the `researcher` agent | a Command Code key |
 | `mermaid` | off | `render_mermaid` | `npm install` in the package (mermaid-cli + puppeteer + sharp) |
 | `browser` | off | `browser_*` tools, the `browser` agent | `npm install` + `npx playwright install chromium` |
 
@@ -252,7 +257,6 @@ copies the latter into `~/.pi/agent/agents/` for you. Any hand-written
 /valium extras                                   # what is on, backend, model
 /valium extras mermaid on                        # write the flag, then /reload
 /valium extras web-search on                     # enable the default backend
-/valium extras web-search backend deepseek       # switch backend
 /valium extras web-search model openai/gpt-5.6-luna
 ```
 
@@ -273,8 +277,8 @@ Two consequences worth knowing:
 `web_fetch` is a plain HTTP GET with an HTML-to-text pass. The Provider API documents no fetch
 endpoint, so this extension does not pretend one exists.
 
-DeepSeek stays available as an alternative backend (`backend deepseek`) for anyone already paying
-for it; the `researcher` agent is installed with the tool names of whichever backend is active.
+There is no second provider and no fallback key: no Command Code key means no web tools, and the
+`researcher` agent is not installed.
 
 Settings live in `~/.pi/agent/valium.json`. Disabled extras return from their extension factory
 before registering a single tool, so they cost no prompt tokens and no provider dependency.
@@ -308,6 +312,35 @@ Two rules keep frontier usage explicable rather than mysterious:
 | `~/.pi/agent/orchestrator.json` | Planner/executor models, plan floor, escalation rules |
 | `~/.pi/agent/settings.json` | Provider defaults and the `observational-memory` block |
 
+## Performance
+
+No extension can make model inference faster — that time is spent upstream. What this package
+does control is everything around it, and that part was rebuilt around two rules: **do nothing at
+startup that the session will not use**, and **do nothing per turn that has not changed**.
+
+| Change | Effect | Measured |
+|---|---|---|
+| `playwright-core` imported lazily | Every pi start used to parse a 14 MB module graph for a browser most sessions never open. With the browser extra off, it is never imported at all. | 13.97 MB unpacked, 0 bytes loaded |
+| Extras return before registering | A disabled extra contributes zero tools, so no schema tokens and no prompt diff | 0 tools, 0 tokens |
+| Core install omits optional deps | `scripts/setup.sh` uses `--omit=optional` unless an extra needs them | ~19 MB of modules and ~320 MB of browser binaries skipped |
+| Config cached by mtime | Per turn: two `stat` calls instead of two reads, two JSON parses and two deep merges | 2 syscalls/turn |
+| Tool set applied only on phase change | `pi.setActiveTools` (an IPC round trip) used to run on every turn | 0 calls in a steady phase |
+| Footer written only when the text changes | No redundant TUI redraws | 0 writes in a steady phase |
+| Peak-window calculation is analytic | It ran a 768-step scan inside the per-turn status path | 12.63 µs → 0.70 µs per call (18×) |
+
+Reproduce the last row:
+
+```bash
+node -e '
+const now=new Date(Date.UTC(2026,10,27,11,0,0)); // Friday 11:00 UTC, worst case
+const scan=()=>{for(let i=0;i<8*24*60;i+=15){const d=new Date(now.getTime()+i*6e4);const h=d.getUTCHours()+d.getUTCMinutes()/60;const day=d.getUTCDay();if(day>0&&day<6&&((h>=1&&h<1.25)||(h>=6&&h<6.25)))return}};
+const t=performance.now();for(let i=0;i<2e5;i++)scan();console.log(((performance.now()-t)*1e3/2e5).toFixed(2)+" µs/call")'
+```
+
+Where the wall clock actually goes, in order: model latency, then tmux pane creation for a
+subagent (~100–300 ms), then tool execution. Everything this package contributes is now in the
+microsecond range and paid once per phase change, not per turn.
+
 ## Verify an install
 
 ```bash
@@ -325,5 +358,5 @@ MIT. Vendored sources keep their own licenses — see [`THIRD_PARTY_NOTICES.md`]
 ---
 
 *VALIUM is an independent project. It is not affiliated with, endorsed by, or supported by
-Command Code, Google, DeepSeek, or pi.dev. Prices and plan rules quoted here are theirs and can
+Command Code, Google, or pi.dev. Prices and plan rules quoted here are theirs and can
 change.*

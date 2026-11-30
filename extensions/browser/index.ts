@@ -38,13 +38,17 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isExtraEnabled } from "../valium-config.js";
 import { Type } from "typebox";
-import {
-  chromium,
-  type BrowserContext,
-  type Page,
-  type ConsoleMessage,
-  type Request,
-} from "playwright-core";
+import type { BrowserContext, Page, ConsoleMessage, Request } from "playwright-core";
+
+/**
+ * playwright-core is ~10 MB of module graph. Importing it statically made every pi start pay
+ * for a browser that most sessions never open, so it is loaded on the first actual launch.
+ */
+let playwrightModule: typeof import("playwright-core") | undefined;
+async function chromiumClient(): Promise<typeof import("playwright-core").chromium> {
+  playwrightModule ??= await import("playwright-core");
+  return playwrightModule.chromium;
+}
 
 type ConsoleEntry = {
   ts: number;
@@ -185,6 +189,7 @@ export default function browserExtension(pi: ExtensionAPI) {
     if (page && !page.isClosed()) return page;
 
     if (!context) {
+      const chromium = await chromiumClient();
       context = await chromium.launchPersistentContext(profileDir, {
         headless,
         viewport: { width: 1280, height: 800 },

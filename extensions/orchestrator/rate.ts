@@ -42,16 +42,18 @@ export function deepseekWindow(now: Date = new Date()): BillingWindow {
 	return { peak: false, next: `off-peak (half price) until ${nextPeak}` };
 }
 
+/** Next peak start, computed directly: no scanning, no allocation. */
 function nextPeakStart(now: Date): string {
-	const probe = new Date(now.getTime());
-	for (let i = 0; i < 8 * 24 * 60; i += 15) {
-		probe.setTime(now.getTime() + i * 60_000);
-		const day = probe.getUTCDay();
+	const dayMs = 86_400_000;
+	const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+	for (let offset = 0; offset <= 3; offset += 1) {
+		const at = midnight + offset * dayMs;
+		const day = new Date(at).getUTCDay();
 		if (day < 1 || day > 5) continue;
-		const hour = probe.getUTCHours() + probe.getUTCMinutes() / 60;
 		for (const [start] of PEAK_WINDOWS_UTC) {
-			if (hour >= start && hour < start + 0.25) {
-				return `${pad(probe.getUTCHours())}:${pad(probe.getUTCMinutes())} UTC`;
+			if (at + start * 3_600_000 > now.getTime()) {
+				const when = new Date(at + start * 3_600_000);
+				return `${pad(when.getUTCHours())}:${pad(when.getUTCMinutes())} UTC`;
 			}
 		}
 	}

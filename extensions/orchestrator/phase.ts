@@ -13,7 +13,7 @@ export const PLAN_TOOLS = ["plan_write", "plan_ready", "plan_status"] as const;
 export const EXEC_TOOLS = ["escalate", "plan_status"] as const;
 
 const PLANNER_PROMPT = `You are the planner. You are read-only: you cannot edit files in this phase.
-Explore with read/grep/find/ls, delegate wide sweeps to the scout agent, then write one concrete plan with plan_write and call plan_ready.
+Explore with read/grep/find/ls, delegate wide sweeps to a subagent, then write one concrete plan with plan_write and call plan_ready.
 The plan must name every file you expect to change and the exact commands that prove the work.
 If the request is a question, a code review, or an explanation that needs no code change, answer it directly - do not write a plan.`;
 
