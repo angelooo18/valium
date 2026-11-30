@@ -41,7 +41,3 @@ Rules:
 - If a milestone is skipped because it is trivial, say so explicitly.
 
 Skip verification for pure questions, read-only exploration, docs/comments-only edits, and one-line changes covered by an obvious existing test — but say that you skipped it and why.
-
-## Permission gate
-
-Consequential actions (recursive deletes outside build dirs, `sudo`, force-push, `git reset --hard`, `git clean -fd`, publish, deploy, `curl | sh`, credential exfiltration, writes outside the project or to sensitive paths) prompt for approval. In headless subagents they are denied by default. Do not try to work around a denial; ask the user or use a safer command. Policy: `~/.pi/agent/permissions.json`; decisions: `~/.pi/agent/permissions-audit.jsonl`.

@@ -1,6 +1,0 @@
-{
-  "enabled": true,
-  "maxConcurrentSubagents": 4,
-  "maxSpawnPerTurn": 4,
-  "maxDepth": 2
-}
