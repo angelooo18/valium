@@ -1,6 +1,6 @@
 {
   "name": "valium",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "VALIUM \u2014 one file: a planner/executor split for Command Code plus synchronous subagents.",
   "type": "module",
   "license": "MIT",

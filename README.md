@@ -49,8 +49,8 @@ per call, four at a time.
 ```json
 {
   "planner": "command-code/google/gemini-4-neon:high",
-  "executor": "command-code/deepseek/deepseek-v4.1-flash:medium",
-  "subagent": "command-code/deepseek/deepseek-v4.1-flash:low",
+  "executor": "command-code/deepseek/deepseek-v4.1-flash:max",
+  "subagent": "command-code/deepseek/deepseek-v4.1-flash:max",
   "timeoutMinutes": 15
 }
 ```
