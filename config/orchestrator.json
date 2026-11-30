@@ -20,21 +20,23 @@
   "planDir": ".pi/plans",
   "minPlanChars": 400,
   "minPlanLines": 8,
-  "requiredSections": ["Goal", "Approach", "Files", "Verification", "Replan triggers"],
+  "requiredSections": [
+    "Goal",
+    "Approach",
+    "Files",
+    "Verification",
+    "Replan triggers"
+  ],
   "planningTools": [
     "read",
     "grep",
     "find",
     "ls",
-    "web_search",
-    "web_fetch",
     "subagent",
     "subagents_list",
     "subagent_limits",
     "permissions_status"
   ],
   "repeatFailure": 2,
-  "planDrift": "warn",
-  "verifierAgent": null,
-  "peakNotice": true
+  "planDrift": "warn"
 }

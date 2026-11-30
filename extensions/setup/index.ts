@@ -1,47 +1,29 @@
 /**
- * /valium - one-command setup for the whole stack.
+ * /valium — one command to configure the whole stack.
  *
- * The stack reads four different places:
- *   ~/.pi/agent/orchestrator.json          planner / executor models and the plan floor
- *   ~/.pi/agent/settings.json              observational-memory.models.{observer,consolidator}
- *   ~/.pi/agent/agents/<name>.md            per-agent model + thinking (frontmatter)
- *   ~/.pi/agent/{permissions,subagent-limits}.json   written by scripts/setup.sh
+ * It writes the three places the stack reads, and nothing else:
+ *   ~/.pi/agent/orchestrator.json   planner, executor, thinking levels
+ *   ~/.pi/agent/settings.json       observational-memory.models
+ *   ~/.pi/agent/agents/subagent.md  the model every subagent spawn inherits
  *
- * `/valium setup` walks those four in order, so a fresh install is: install the package,
- * /login, /valium setup. Nothing else needs hand-editing.
- *
- * Writes are surgical and reversible: settings.json is backed up before being touched,
- * and an agent override is only overwritten when it carries the `valium-managed` marker.
+ * Writes are surgical: settings.json is backed up first, and an agent override is only
+ * overwritten when it carries the `valium-managed` marker.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	commandCodeKeyPresent,
-	loadValiumConfig,
-	saveValiumConfig,
-	type ExtraName,
-	type ValiumConfig,
-	webEnabled,
-} from "../valium-config.js";
 
-const BASE_AGENTS = ["subagent"] as const;
-const EXTRA_AGENTS = ["researcher", "browser"] as const;
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
-const BUNDLED_AGENTS = fileURLToPath(new URL("../../agents/", import.meta.url));
-const EXTRA_AGENTS_DIR = fileURLToPath(new URL("../../extras/agents/", import.meta.url));
-const PACKAGE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const AGENTS_SOURCE = fileURLToPath(new URL("../../agents/", import.meta.url));
+const SUBAGENT = "subagent";
+const STAR = "★ ";
 
 type Level = (typeof LEVELS)[number];
-
-interface ModelChoice {
-	provider: string;
-	id: string;
-	label: string;
-}
+type Choice = { provider: string; id: string; label: string };
+type ModelSlot = { provider?: string; id?: string; thinking?: string };
 
 function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -57,450 +39,297 @@ function readJson(path: string): Record<string, unknown> {
 	}
 }
 
-function writeFileAtomic(path: string, contents: string): void {
+function writeAtomic(path: string, body: string): void {
 	mkdirSync(dirname(path), { recursive: true });
-	const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-	writeFileSync(tmp, contents, "utf-8");
-	renameSync(tmp, path);
+	const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
+	writeFileSync(temp, body, "utf-8");
+	renameSync(temp, path);
 }
 
 function writeJson(path: string, value: unknown): void {
-	writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+	writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** Back up a file once per run before rewriting it. */
 function backup(path: string): string | undefined {
 	if (!existsSync(path)) return undefined;
-	const target = `${path}.bak-${Date.now()}`;
-	writeFileAtomic(target, readFileSync(path, "utf-8"));
-	return target;
+
+	const copy = `${path}.bak-${Date.now()}`;
+	writeAtomic(copy, readFileSync(path, "utf-8"));
+	return copy;
 }
 
-function uniq<T>(values: readonly T[]): T[] {
-	return [...new Set(values)];
-}
-
-/** Every chat model whose provider has working credentials, as pickable strings. */
-function modelChoices(ctx: ExtensionContext): ModelChoice[] {
-	let models: ReturnType<typeof ctx.modelRegistry.getAvailable>;
-	try {
-		models = ctx.modelRegistry.getAvailable();
-	} catch {
-		models = ctx.modelRegistry.getAll();
-	}
+/** Chat models whose provider has credentials, sorted and deduped. */
+function choices(ctx: ExtensionContext): Choice[] {
+	const list = ctx.modelRegistry.getAvailable();
 	const seen = new Set<string>();
-	const choices: ModelChoice[] = [];
-	for (const model of models) {
+	const out: Choice[] = [];
+
+	for (const model of list) {
 		const key = `${model.provider}/${model.id}`;
 		if (seen.has(key)) continue;
+
 		seen.add(key);
-		choices.push({ provider: model.provider, id: model.id, label: `${model.provider} :: ${model.id}` });
+		out.push({ provider: model.provider, id: model.id, label: `${model.provider} :: ${model.id}` });
 	}
-	return choices.sort((a, b) => a.label.localeCompare(b.label));
+
+	return out.sort((left, right) => left.label.localeCompare(right.label));
 }
 
-const RECOMMENDED = "★ ";
+function options(list: readonly Choice[], preferred?: string): string[] {
+	const rendered = list.map((item) => `${item.id === preferred ? STAR : ""}${item.label}`);
+	const index = rendered.findIndex((label) => label.startsWith(STAR));
 
-function renderOptions(choices: readonly ModelChoice[], recommended?: string): string[] {
-	return choices.map((choice) => {
-		const hint = recommended && choice.id === recommended ? RECOMMENDED : "";
-		return `${hint}${choice.label}`;
-	});
+	if (index > 0) rendered.unshift(rendered.splice(index, 1)[0] as string);
+	return rendered;
 }
 
-function parseChoice(picked: string | undefined, choices: readonly ModelChoice[]): ModelChoice | undefined {
-	if (!picked) return undefined;
-	const label = picked.startsWith(RECOMMENDED) ? picked.slice(RECOMMENDED.length) : picked;
-	return choices.find((choice) => choice.label === label);
+function decode(picked: string, list: readonly Choice[]): Choice | undefined {
+	const label = picked.startsWith(STAR) ? picked.slice(STAR.length) : picked;
+	return list.find((item) => item.label === label);
 }
 
-async function pickModel(
-	ctx: ExtensionContext,
-	title: string,
-	choices: readonly ModelChoice[],
-	recommended?: string,
-): Promise<ModelChoice | undefined> {
-	const options = renderOptions(choices, recommended);
-	if (recommended) {
-		// Put the recommended entry first so Enter picks it.
-		const index = options.findIndex((option) => option.startsWith(RECOMMENDED));
-		if (index > 0) options.unshift(options.splice(index, 1)[0] as string);
-	}
-	return parseChoice(await ctx.ui.select(title, options), choices);
+async function pickModel(ctx: ExtensionContext, title: string, list: readonly Choice[], preferred?: string): Promise<Choice | undefined> {
+	const picked = await ctx.ui.select(title, options(list, preferred));
+	return picked ? decode(picked, list) : undefined;
 }
 
 async function pickLevel(ctx: ExtensionContext, title: string, fallback: Level): Promise<Level | undefined> {
-	const options = LEVELS.map((level) => (level === fallback ? `${RECOMMENDED}${level}` : level));
-	const index = options.findIndex((option) => option.startsWith(RECOMMENDED));
-	if (index > 0) options.unshift(options.splice(index, 1)[0] as string);
-	const picked = await ctx.ui.select(title, options);
+	const rendered = LEVELS.map((level) => (level === fallback ? `${STAR}${level}` : level));
+	const index = rendered.findIndex((label) => label.startsWith(STAR));
+
+	if (index > 0) rendered.unshift(rendered.splice(index, 1)[0] as string);
+
+	const picked = await ctx.ui.select(title, rendered);
 	if (!picked) return undefined;
-	const level = picked.startsWith(RECOMMENDED) ? picked.slice(RECOMMENDED.length) : picked;
+
+	const level = picked.startsWith(STAR) ? picked.slice(STAR.length) : picked;
 	return (LEVELS as readonly string[]).includes(level) ? (level as Level) : fallback;
 }
 
-/** Replace `model:` / `thinking:` in an agent's frontmatter, preserving the prompt body. */
-function rewriteAgent(text: string, model: string, thinking: string): string {
-	const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
-	if (!match) return text;
-	const kept = (match[1] ?? "")
+function rewriteAgent(body: string, model: string, thinking: string): string {
+	const front = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(body);
+	if (!front) return body;
+
+	const kept = (front[1] ?? "")
 		.split(/\r?\n/)
 		.filter((line) => !/^\s*(model|thinking|valium-managed)\s*:/.test(line));
+
 	kept.push(`model: ${model}`, `thinking: ${thinking}`, 'valium-managed: "true"');
-	const body = text.slice(match[0].length);
-	return `---\n${kept.join("\n").trim()}\n---\n${body}`;
+	return `---\n${kept.join("\n").trim()}\n---\n${body.slice(front[0].length)}`;
 }
 
-function isManaged(path: string): boolean {
+function managed(path: string): boolean {
 	if (!existsSync(path)) return true;
-	try {
-		const head = readFileSync(path, "utf-8").slice(0, 2000);
-		return /valium-managed\s*:/.test(head);
-	} catch {
-		return false;
-	}
+	return /valium-managed\s*:/.test(readFileSync(path, "utf-8").slice(0, 2000));
 }
 
-// ------------------------------------------------------------------ setup
+interface Picks {
+	planner: Choice;
+	plannerThinking: Level;
+	executor: Choice;
+	executorThinking: Level;
+	memory: Choice;
+	memoryThinking: Level;
+	subagent?: Choice;
+	subagentThinking: Level;
+}
 
-async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-	if (!ctx.hasUI) {
-		ctx.ui.notify("/valium setup needs interactive mode. Use scripts/setup.sh for headless installs.", "error");
-		return;
-	}
+async function collect(ctx: ExtensionContext): Promise<Picks | undefined> {
+	const list = choices(ctx);
 
-	const choices = modelChoices(ctx);
-	if (choices.length === 0) {
+	if (list.length === 0) {
 		ctx.ui.notify("No models with working credentials. Run /login first, then /valium setup.", "error");
-		return;
+		return undefined;
 	}
 
-	const proceed = await ctx.ui.confirm("VALIUM setup", "Configure orchestrator, memory and subagent models now?");
-	if (!proceed) {
-		ctx.ui.notify("Nothing written.", "info");
-		return;
-	}
+	const cancel = (where: string): undefined => {
+		ctx.ui.notify(`Setup cancelled at ${where}. Nothing written.`, "info");
+		return undefined;
+	};
 
-	// 1. Planner --------------------------------------------------------------
-	const planner = await pickModel(ctx, "Planner model — frontier, plans and reviews", choices, "google/gemini-4-neon");
-	if (!planner) return void ctx.ui.notify("Setup cancelled at planner. Nothing written.", "info");
+	const planner = await pickModel(ctx, "Planner model — frontier, plans and reviews", list, "google/gemini-4-neon");
+	if (!planner) return cancel("planner");
+
 	const plannerThinking = await pickLevel(ctx, "Planner thinking level", "high");
-	if (!plannerThinking) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
+	if (!plannerThinking) return cancel("planner thinking");
 
-	// 2. Executor -------------------------------------------------------------
-	const executorPool = choices.filter((choice) => !(choice.provider === planner.provider && choice.id === planner.id));
-	const executor = await pickModel(ctx, "Executor model — cheap, does the work", executorPool, "deepseek/deepseek-v4.1-flash");
-	if (!executor) return void ctx.ui.notify("Setup cancelled at executor. Nothing written.", "info");
+	const pool = list.filter((item) => item.provider !== planner.provider || item.id !== planner.id);
+	const executor = await pickModel(ctx, "Executor model — cheap, does the work", pool, "deepseek/deepseek-v4.1-flash");
+	if (!executor) return cancel("executor");
+
 	const executorThinking = await pickLevel(ctx, "Executor thinking level", "medium");
-	if (!executorThinking) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
+	if (!executorThinking) return cancel("executor thinking");
 
-	// 3. Observational memory -------------------------------------------------
-	const memoryKeep = await ctx.ui.confirm(
+	const reuse = await ctx.ui.confirm(
 		"Observational memory",
-		"Point the memory observer and consolidator at the executor model (cheap, recommended)?\nChoose No to pick a different model.",
+		"Distil memory with the executor model (cheap, recommended)?\nNo lets you pick a different model.",
 	);
-	let memoryModel = executor;
+
+	let memory = executor;
 	let memoryThinking: Level = "low";
-	if (!memoryKeep) {
-		const picked = await pickModel(ctx, "Memory observer/consolidator model", choices, "meta/muse-ember");
-		if (!picked) return void ctx.ui.notify("Setup cancelled at memory. Nothing written.", "info");
-		memoryModel = picked;
+
+	if (!reuse) {
+		const picked = await pickModel(ctx, "Memory observer/consolidator model", list);
+		if (!picked) return cancel("memory");
+
 		const level = await pickLevel(ctx, "Memory thinking level", "low");
-		if (!level) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
+		if (!level) return cancel("memory thinking");
+
+		memory = picked;
 		memoryThinking = level;
 	}
 
-	if (memoryModel.provider === planner.provider && memoryModel.id === planner.id) {
-		const proceed = await ctx.ui.confirm(
+	const picks: Picks = { planner, plannerThinking, executor, executorThinking, memory, memoryThinking, subagentThinking: "medium" };
+
+	if (memory.provider === planner.provider && memory.id === planner.id) {
+		const ok = await ctx.ui.confirm(
 			"Frontier model for memory",
-			"The memory observer would run on the planner model. Memory is distilled on every turn, so this raises frontier usage without the phase split limiting it. Continue?",
+			"Memory is distilled on every turn, so this raises frontier usage outside the phase split. Continue?",
 		);
-		if (!proceed) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
+
+		if (!ok) return cancel("memory model");
 	}
 
-	// 4. Subagents ------------------------------------------------------------
-	const subagentKeep = await ctx.ui.confirm(
-		"Subagent models",
-		`Point all bundled agents (${agentSources()
-			.map((entry) => entry.name)
-			.join(", ")}) at one model?\nChoose No to leave their frontmatter as is.`,
-	);
-	let subagentModel: ModelChoice | undefined;
-	let subagentThinking: Level = "medium";
-	if (subagentKeep) {
-		subagentModel = await pickModel(ctx, "Subagent model", choices, executor.id);
-		if (!subagentModel) return void ctx.ui.notify("Setup cancelled at subagents. Nothing written.", "info");
-		const level = await pickLevel(ctx, "Subagent thinking level", "medium");
-		if (!level) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
-		subagentThinking = level;
-	}
+	const stamp = await ctx.ui.confirm("Subagent model", `Stamp one model on the ${SUBAGENT} definition?\nNo leaves it inheriting the session model.`);
+	if (!stamp) return picks;
 
-	// 5. Summary + write ------------------------------------------------------
-	const summary = [
+	const subagent = await pickModel(ctx, "Subagent model", list, executor.id);
+	if (!subagent) return cancel("subagent");
+
+	const subagentThinking = await pickLevel(ctx, "Subagent thinking level", "medium");
+	if (!subagentThinking) return cancel("subagent thinking");
+
+	return { ...picks, subagent, subagentThinking };
+}
+
+function summary(picks: Picks): string {
+	const line = (role: string, choice: Choice, level: Level): string => `${role.padEnd(10)} ${choice.provider}/${choice.id} (${level})`;
+	const subagent = picks.subagent ? line("subagent", picks.subagent, picks.subagentThinking) : "subagent   unchanged";
+
+	return [
 		"Write this configuration?",
 		"",
-		`planner      ${planner.provider}/${planner.id} (${plannerThinking})`,
-		`executor     ${executor.provider}/${executor.id} (${executorThinking})`,
-		`memory       ${memoryModel.provider}/${memoryModel.id} (${memoryThinking})`,
-		`subagents    ${subagentModel ? `${subagentModel.provider}/${subagentModel.id} (${subagentThinking})` : "unchanged"}`,
-		"",
-		`Files: ~/.pi/agent/orchestrator.json, settings.json${subagentModel ? ", agents/*.md" : ""}`,
+		line("planner", picks.planner, picks.plannerThinking),
+		line("executor", picks.executor, picks.executorThinking),
+		line("memory", picks.memory, picks.memoryThinking),
+		subagent,
 	].join("\n");
-	if (!(await ctx.ui.confirm("Confirm", summary))) {
+}
+
+function writeOrchestrator(picks: Picks): string {
+	const path = join(agentDir(), "orchestrator.json");
+	const existing = readJson(path);
+	const virtual = (existing.virtual ?? {}) as Record<string, unknown>;
+	const virtualProvider = typeof virtual.provider === "string" ? virtual.provider : "command-code";
+	const virtualId = typeof virtual.id === "string" ? virtual.id : "orchestrator";
+
+	writeJson(path, {
+		...existing,
+		enabled: true,
+		virtual: { ...virtual, provider: virtualProvider, id: virtualId },
+		planner: { provider: picks.planner.provider, id: picks.planner.id, thinking: picks.plannerThinking },
+		executor: { provider: picks.executor.provider, id: picks.executor.id, thinking: picks.executorThinking },
+	});
+
+	return path;
+}
+
+function writeMemory(picks: Picks): string {
+	const path = join(agentDir(), "settings.json");
+	const settings = readJson(path);
+	const block = (settings["observational-memory"] ?? {}) as Record<string, unknown>;
+	const model = (thinking: Level) => ({ provider: picks.memory.provider, id: picks.memory.id, thinking });
+
+	block.models = { observer: model(picks.memoryThinking), consolidator: model(picks.memoryThinking) };
+	settings["observational-memory"] = block;
+
+	const copy = backup(path);
+	writeJson(path, settings);
+	return copy ? `${path} (backup ${copy.split("/").pop()})` : path;
+}
+
+function writeSubagent(picks: Picks): string | undefined {
+	if (!picks.subagent) return undefined;
+
+	const source = join(AGENTS_SOURCE, `${SUBAGENT}.md`);
+	const target = join(agentDir(), "agents", `${SUBAGENT}.md`);
+	if (!existsSync(source) || !managed(target)) return undefined;
+
+	writeAtomic(target, rewriteAgent(readFileSync(source, "utf-8"), picks.subagent.id, picks.subagentThinking));
+	return target;
+}
+
+async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify("/valium setup needs interactive mode. Headless installs use scripts/setup.sh.", "error");
+		return;
+	}
+
+	const picks = await collect(ctx);
+	if (!picks) return;
+
+	if (!(await ctx.ui.confirm("Confirm", summary(picks)))) {
 		ctx.ui.notify("Nothing written.", "info");
 		return;
 	}
 
-	const written: string[] = [];
-	const agentDirPath = agentDir();
-	const orchestratorPath = join(agentDirPath, "orchestrator.json");
-	const existingOrchestrator = readJson(orchestratorPath);
-	const virtualConfig =
-		existingOrchestrator.virtual && typeof existingOrchestrator.virtual === "object"
-			? (existingOrchestrator.virtual as Record<string, unknown>)
-			: {};
+	const written = [writeOrchestrator(picks), writeMemory(picks), writeSubagent(picks)].filter(Boolean);
 
-	writeJson(orchestratorPath, {
-		...existingOrchestrator,
-		enabled: true,
-		virtual: {
-			provider: typeof virtualConfig.provider === "string" ? virtualConfig.provider : "command-code",
-			id: typeof virtualConfig.id === "string" ? virtualConfig.id : "orchestrator",
-			name: typeof virtualConfig.name === "string" ? virtualConfig.name : "Orchestrator",
-			contextWindow: typeof virtualConfig.contextWindow === "number" ? virtualConfig.contextWindow : 1_000_000,
-			maxTokens: typeof virtualConfig.maxTokens === "number" ? virtualConfig.maxTokens : 32_768,
-		},
-		planner: { provider: planner.provider, id: planner.id, thinking: plannerThinking },
-		executor: { provider: executor.provider, id: executor.id, thinking: executorThinking },
-	});
-	written.push(orchestratorPath);
+	ctx.ui.notify(
+		["Configuration written:", ...written.map((path) => `  ${path}`), "", "Run /reload, then /orchestrator on."].join("\n"),
+		"info",
+	);
+}
 
-	const settingsPath = join(agentDirPath, "settings.json");
-	const settings = readJson(settingsPath);
-	const om = settings["observational-memory"];
-	const omBlock = om && typeof om === "object" ? { ...(om as Record<string, unknown>) } : {};
-	omBlock.models = {
-		observer: { provider: memoryModel.provider, id: memoryModel.id, thinking: memoryThinking },
-		consolidator: { provider: memoryModel.provider, id: memoryModel.id, thinking: memoryThinking },
+function show(ctx: ExtensionContext): void {
+	const orchestrator = readJson(join(agentDir(), "orchestrator.json"));
+	const settings = readJson(join(agentDir(), "settings.json"));
+	const memory = (settings["observational-memory"] ?? {}) as { models?: { observer?: unknown } };
+
+	const render = (value: unknown): string => {
+		const ref = value as ModelSlot | undefined;
+		if (!ref || !ref.id) return "(unset)";
+
+		const where = `${ref.provider ?? "?"}/${ref.id}`;
+		return ref.thinking ? `${where}:${ref.thinking}` : where;
 	};
-	settings["observational-memory"] = omBlock;
-	const settingsBackup = backup(settingsPath);
-	writeJson(settingsPath, settings);
-	written.push(`${settingsPath}${settingsBackup ? ` (backup: ${settingsBackup.split("/").pop()})` : ""}`);
 
-	if (subagentModel) {
-		let count = 0;
-		for (const { name, source } of agentSources()) {
-			const target = join(agentDirPath, "agents", `${name}.md`);
-			if (!isManaged(target)) continue; // never clobber a hand-written override
-			writeFileAtomic(target, rewriteAgent(readFileSync(source, "utf-8"), subagentModel.id, subagentThinking));
-			count += 1;
-		}
-		if (count > 0) written.push(`${join(agentDirPath, "agents")}/*.md (${count} agents)`);
-	}
+	const agentPath = join(agentDir(), "agents", `${SUBAGENT}.md`);
+	const source = existsSync(agentPath) ? agentPath : join(AGENTS_SOURCE, `${SUBAGENT}.md`);
+	const body = existsSync(source) ? readFileSync(source, "utf-8").slice(0, 2000) : "";
+	const agentModel = /^model:\s*(.+)$/m.exec(body)?.[1]?.trim() ?? "(inherits the session model)";
 
 	ctx.ui.notify(
 		[
-			"Configuration written:",
-			...written.map((path) => `  ${path}`),
+			`planner    ${render(orchestrator.planner)}`,
+			`executor   ${render(orchestrator.executor)}`,
+			`memory     ${render(memory.models?.observer)}`,
+			`subagent   ${agentModel}${existsSync(agentPath) ? " (override)" : ""}`,
 			"",
-			"Run /reload, then /orchestrator on.",
-			"Observational memory: /om on.",
+			`config: ${join(agentDir(), "orchestrator.json")}`,
 		].join("\n"),
 		"info",
 	);
 }
 
-// ------------------------------------------------------------------ show
+export default function valium(pi: ExtensionAPI): void {
+	pi.registerCommand("valium", {
+		description: "VALIUM setup: choose the planner, executor, memory and subagent models",
+		handler: async (args, ctx) => {
+			const verb = (args ?? "").trim().split(/\s+/)[0] ?? "setup";
 
-function show(pi: ExtensionAPI, ctx: ExtensionContext): void {
-	const cfg = readJson(join(agentDir(), "orchestrator.json"));
-	const settings = readJson(join(agentDir(), "settings.json"));
-	const om = settings["observational-memory"] as { models?: Record<string, { provider?: string; id?: string; thinking?: string }> } | undefined;
-
-	const fmt = (ref: unknown): string => {
-		if (!ref || typeof ref !== "object") return "(unset)";
-		const value = ref as { provider?: string; id?: string; thinking?: string };
-		return `${value.provider ?? "?"}/${value.id ?? "?"}${value.thinking ? `:${value.thinking}` : ""}`;
-	};
-
-	const lines = [
-		`planner   ${fmt(cfg.planner)}`,
-		`executor  ${fmt(cfg.executor)}`,
-		`memory    ${fmt(om?.models?.observer)}`,
-	];
-
-	for (const { name, source } of agentSources()) {
-		const override = join(agentDir(), "agents", `${name}.md`);
-		const path = existsSync(override) ? override : source;
-		let model = "(frontmatter default)";
-		try {
-			const head = readFileSync(path, "utf-8").slice(0, 2000);
-			model = /^model:\s*(.+)$/m.exec(head)?.[1]?.trim() ?? model;
-		} catch {
-			// keep the default label
-		}
-		lines.push(`${name.padEnd(10)}${model}${existsSync(override) ? " (override)" : ""}`);
-	}
-	lines.push("", `config: ${join(agentDir(), "orchestrator.json")}`);
-	ctx.ui.notify(lines.join("\n"), "info");
-}
-
-
-/** Every agent definition this package can install: base roster plus the extras. */
-function agentSources(): Array<{ name: string; source: string }> {
-	const out: Array<{ name: string; source: string }> = [];
-	for (const name of [...BASE_AGENTS, ...EXTRA_AGENTS]) {
-		for (const dir of [BUNDLED_AGENTS, EXTRA_AGENTS_DIR]) {
-			const source = join(dir, `${name}.md`);
-			if (existsSync(source)) {
-				out.push({ name, source });
-				break;
-			}
-		}
-	}
-	return out;
-}
-
-// ------------------------------------------------------------------ extras
-
-const EXTRAS: Record<string, ExtraName> = {
-	"web-search": "webSearch",
-	websearch: "webSearch",
-	search: "webSearch",
-	mermaid: "mermaid",
-	browser: "browser",
-};
-
-/** Agent definitions that only make sense when their extra is on. */
-const EXTRA_AGENT: Partial<Record<ExtraName, string>> = {
-	webSearch: "researcher",
-	browser: "browser",
-};
-
-function extrasReport(): string {
-	const cfg = loadValiumConfig();
-	const web = cfg.extras.webSearch;
-	const active = webEnabled();
-	const enabled = (value: boolean | "auto"): string =>
-		value === "auto" ? "auto (on when a key is configured)" : value ? "on" : "off";
-
-	return [
-		"Optional capabilities:",
-		`  web-search  ${enabled(web.enabled)} · ${active ? "active" : "inactive"}`,
-		`              model ${web.model ?? "(not set)"}`,
-		`  mermaid     ${enabled(cfg.extras.mermaid)}`,
-		`  browser     ${enabled(cfg.extras.browser)}`,
-		"",
-		`Command Code key: ${commandCodeKeyPresent() ? "configured" : "missing - /login command-code"}`,
-		"",
-		"Commands:",
-		"  /valium extras <name> on|off|auto      toggle",
-		"  /valium extras web-search model <provider/id>",
-		"Then /reload.",
-	].join("\n");
-}
-
-/** Agent definitions that only exist while their extra is on. */
-function installExtraAgent(name: string, enable: boolean): void {
-	const target = join(agentDir(), "agents", `${name}.md`);
-	if (!enable) {
-		if (existsSync(target) && isManaged(target)) unlinkSync(target);
-		return;
-	}
-	const source = join(EXTRA_AGENTS_DIR, `${name}.md`);
-	if (!existsSync(source)) return;
-	if (!isManaged(target)) return; // hand-written override wins
-	writeFileAtomic(target, readFileSync(source, "utf-8"));
-}
-
-async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Promise<void> {
-	const cfg: ValiumConfig = loadValiumConfig();
-	const key = (argv[0] ?? "").toLowerCase();
-	const action = (argv[1] ?? "").toLowerCase();
-	const value = argv[2];
-
-	if (!key) {
-		ctx.ui.notify(extrasReport(), "info");
-		return;
-	}
-
-	const name = EXTRAS[key];
-	if (!name) {
-		ctx.ui.notify(`Unknown extra "${key}".\n\n${extrasReport()}`, "info");
-		return;
-	}
-
-	if (name === "webSearch") {
-		const web = cfg.extras.webSearch;
-		if (action === "model") {
-			if (!value) {
-				ctx.ui.notify("Usage: /valium extras web-search model <provider/id>", "info");
+			if (verb === "show" || verb === "status") {
+				show(ctx);
 				return;
 			}
-			web.model = value;
-		} else if (action === "on" || action === "off" || action === "auto") {
-			web.enabled = action === "auto" ? "auto" : action === "on";
-		} else {
-			ctx.ui.notify(`Usage: /valium extras web-search <on|off|auto|model>\n\n${extrasReport()}`, "info");
-			return;
-		}
-	} else if (action === "on" || action === "off") {
-		cfg.extras[name] = action === "on";
-	} else {
-		ctx.ui.notify(`Usage: /valium extras ${key} <on|off>`, "info");
-		return;
-	}
 
-	saveValiumConfig(cfg);
+			if (verb === "setup") {
+				await setup(pi, ctx);
+				return;
+			}
 
-	if (name === "webSearch") {
-		installExtraAgent("researcher", webEnabled());
-	} else if (name === "browser" && EXTRA_AGENT.browser) {
-		installExtraAgent(EXTRA_AGENT.browser, cfg.extras.browser);
-	}
-
-	const deps: Record<string, string> = {
-		mermaid: "npm install @mermaid-js/mermaid-cli puppeteer sharp",
-		browser: "npm install playwright && npx playwright install chromium",
-		webSearch: "",
-	};
-	const enabledNow = name === "webSearch" ? cfg.extras.webSearch.enabled !== false : Boolean(cfg.extras[name]);
-	const needed = enabledNow ? deps[name] : "";
-	const missingKey =
-		name === "webSearch" && enabledNow && !webEnabled() ? "No Command Code key. Run /login command-code first." : "";
-
-	ctx.ui.notify(
-		[
-			`${key}: ${name === "webSearch" && action === "model" ? `model ${value}` : action}`,
-			extrasReport(),
-			needed ? `Dependencies (run in the VALIUM package): ${needed}` : "",
-			missingKey,
-			"Run /reload to apply extension changes.",
-		]
-			.filter((line) => line.length > 0)
-			.join("\n"),
-		"info",
-	);
-}
-
-export default function valiumSetup(pi: ExtensionAPI): void {
-	pi.registerCommand("valium", {
-		description: "VALIUM setup: choose orchestrator, memory and subagent models",
-		handler: async (args, ctx) => {
-			const words = (args ?? "").trim().split(/\s+/).filter(Boolean);
-			const verb = words[0] ?? "setup";
-			if (verb === "show" || verb === "status") return show(pi, ctx);
-			if (verb === "extras") return extrasCommand(ctx, words.slice(1));
-			if (verb === "setup") return setup(pi, ctx);
 			ctx.ui.notify(
-				[
-					"usage: /valium [setup|show|extras]",
-					"  setup                     choose planner, executor, memory and subagent models",
-					"  show                      print the effective model configuration",
-					"  extras                    list optional capabilities",
-					"  extras <name> <on|off|auto>  toggle web-search, mermaid or browser",
-				].join("\n"),
+				["usage: /valium [setup|show]", "  setup  choose planner, executor, memory and subagent models", "  show   print the effective model configuration"].join("\n"),
 				"info",
 			);
 		},

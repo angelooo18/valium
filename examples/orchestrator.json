@@ -1,9 +1,8 @@
 {
-  "$schema": "https://raw.githubusercontent.com/angelooo18/valium/main/orchestrator.schema.json",
-  "_comment": "Copy to ~/.pi/agent/orchestrator.json. Project overrides go in <project>/.pi/orchestrator.json and are read only when the project is trusted.",
-
+  "_comment": "Copy to ~/.pi/agent/orchestrator.json. A project override goes in <project>/.pi/orchestrator.json and is read only when the project is trusted.",
+  "_planner": "Frontier model. Called only at phase boundaries.",
+  "_executor": "Cheap model. Must differ from planner.id.",
   "enabled": true,
-
   "virtual": {
     "provider": "command-code",
     "id": "orchestrator",
@@ -11,42 +10,36 @@
     "contextWindow": 1000000,
     "maxTokens": 32768
   },
-
   "planner": {
-    "_comment": "Frontier model. Called at phase boundaries only.",
     "provider": "command-code",
     "id": "google/gemini-4-neon",
     "thinking": "high"
   },
-
   "executor": {
-    "_comment": "Cheap model. Must differ from planner.id, or /orchestrator on refuses.",
     "provider": "command-code",
     "id": "deepseek/deepseek-v4.1-flash",
     "thinking": "medium"
   },
-
   "planDir": ".pi/plans",
   "minPlanChars": 400,
   "minPlanLines": 8,
-  "requiredSections": ["Goal", "Approach", "Files", "Verification", "Replan triggers"],
-
-  "_comment_planningTools": "Extra tools the planner keeps. edit/write/bash are never included: the planner is read-only by construction.",
+  "requiredSections": [
+    "Goal",
+    "Approach",
+    "Files",
+    "Verification",
+    "Replan triggers"
+  ],
   "planningTools": [
     "read",
     "grep",
     "find",
     "ls",
-    "web_search",
-    "web_fetch",
     "subagent",
     "subagents_list",
     "subagent_limits",
     "permissions_status"
   ],
-
   "repeatFailure": 2,
-  "planDrift": "warn",
-  "verifierAgent": null,
-  "peakNotice": true
+  "planDrift": "warn"
 }

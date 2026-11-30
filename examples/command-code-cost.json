@@ -1,0 +1,9 @@
+{
+  "_comment": "Command Code list prices in USD per 1M tokens, captured 2026-11. Copy a cost block into the matching model entry in ~/.pi/agent/models.json so /session shows real spend. Verify at commandcode.ai/models.",
+  "command-code/google/gemini-4-neon": { "cost": { "input": 3.0, "output": 15.0, "cacheRead": 0.15, "cacheWrite": 0 } },
+  "command-code/deepseek/deepseek-v4.1-flash": {
+    "_comment": "Off-peak. Peak (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri) is $0.30 / $1.20 / $0.006.",
+    "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 }
+  },
+  "command-code/meta/muse-ember": { "cost": { "input": 0.1, "output": 0.5, "cacheRead": 0.004, "cacheWrite": 0 } }
+}

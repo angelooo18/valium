@@ -1,7 +1,7 @@
 # Third-party notices
 
-VALIUM vendors two MIT-licensed pi packages and includes the user-authored Mermaid
-extension. The vendored source keeps its original license files.
+VALIUM vendors two MIT-licensed pi packages. The vendored source keeps its original license
+files.
 
 The orchestrator under `extensions/orchestrator/` is original VALIUM code, MIT licensed
 under the root `LICENSE`. It has no runtime dependencies.
@@ -20,18 +20,10 @@ under the root `LICENSE`. It has no runtime dependencies.
 - License: MIT (see `vendor/pi-observational-memory/LICENSE`)
 - Location: `vendor/pi-observational-memory`
 
-## Mermaid extension
+## External dependencies
 
-- Source: https://github.com/angelooo18/mermaid
-- License: MIT, as part of ASLAN
-- Location: `vendor/mermaid`
-
-## External npm dependencies
-
-ASLAN declares its external runtime dependencies in `package.json`; they are installed by
-npm and keep their own licenses. These include `playwright` (Apache-2.0),
-`@mermaid-js/mermaid-cli` (MIT), `puppeteer` (Apache-2.0), and `sharp` (Apache-2.0).
-Browser binaries downloaded by the setup script are not distributed in this repository.
+VALIUM has no runtime npm dependencies. Everything it needs at runtime is either in the pi
+installation or vendored above; the only external tool is `tmux`, which subagents use.
 
 ## VALIUM code
 

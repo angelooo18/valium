@@ -1,333 +1,334 @@
 /**
- * commandcode-orchestrator - a phase-routed planner/executor for pi.
+ * command-code/orchestrator — one /model entry, two physical models.
  *
- * One `/model` entry (`command-code/orchestrator`) that dispatches every request to one of
- * two physical models:
+ *   planning / ready / replanning  ->  planner   (frontier, read-only)
+ *   executing                      ->  executor  (cheap, full tools)
  *
- *   planning / replanning / plan-ready  -> the planner   (frontier, read-only tools)
- *   executing / off                     -> the executor  (cheap, full tools)
+ * route() is pure: it reads the phase and returns a model. Nothing changes the phase inside it,
+ * so a request can never be routed by a half-updated state, and every tool continuation stays on
+ * the model that started the phase (keeping the provider's prompt cache warm).
  *
- * The frontmatter of the design, in one place:
- *
- *  - The planner never edits. Tool gating removes edit/write/bash for the whole phase, so
- *    "plan first" is enforced by the harness, not by a prompt asking nicely.
- *  - The executor never replans. It can only call `escalate`, which is the single edge back
- *    to the planner. Escalation is also triggered mechanically: the same command failing
- *    `repeatFailure` times, an edit outside the plan's file list, or a verifier FAIL.
- *  - Acceptance criteria are frozen at plan_write and handed to the executor verbatim, so a
- *    later review compares against the agreed text instead of a reinterpretation.
- *  - Nothing here rewrites the transcript or touches compaction. Both models share one
- *    session, so observational memory observes the planning *and* the execution in a single
- *    ledger, and the provider's prompt cache stays valid inside each phase.
- *
- * Credit safety is a design constraint, not a feature: the frontier model is only asked at
- * phase boundaries, it never receives the executor's tool output by construction (it is not
- * the model making those requests), and `/orchestrator off` returns to the plain model.
+ * The only edge into `executing` is plan_ready, and plan_ready refuses without a plan on the
+ * branch. There is no path from a user message straight to the executor.
  */
 
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULTS, loadConfig, type OrchestratorConfig } from "./config.js";
+import { agentDir, DEFAULTS, loadConfig, type Config, type ModelRef } from "./config.js";
 import { registerGates } from "./gates.js";
-import { executorToolSet, plannerToolSet, promptFor, statusLine } from "./phase.js";
-import { deepseekWindow, hasTimeOfDayPricing } from "./rate.js";
-import { activeModelLabel, clearModelCache, registerRouter, resolveModel } from "./router.js";
-import { getState, isPlannerPhase, resetState, restoreState, setState, transition, STATE_ENTRY } from "./state.js";
-import { registerTools } from "./tools.js";
+import { executorTools, plannerTools, promptFor, registerPlanTools } from "./plan.js";
+import { isPlanning, reset, restore, state, transition, STATE_ENTRY } from "./state.js";
 
 const STATUS_KEY = "orchestrator";
 
-let cfg: OrchestratorConfig = DEFAULTS;
-/** Tools the session had before we started gating. `null` means "not captured yet". */
-let baselineTools: string[] | null = null;
-/** Signature of the tool set currently applied, so an unchanged set costs nothing. */
-let appliedTools: string | null = null;
-/** Last status line written, so identical status does not redraw the footer every turn. */
+let config: Config = DEFAULTS;
+let baseline: string[] | null = null;
+let applied: string | null = null;
 let lastStatus = "";
 
-export default function orchestrator(pi: ExtensionAPI): void {
-	cfg = loadConfig(process.cwd(), false);
-	if (!cfg.enabled) return;
+const catalog = new Map<string, Model<Api>>();
 
-	registerRouter(pi, () => cfg);
+function model(ctx: ExtensionContext, ref: ModelRef): Model<Api> {
+	const key = `${ref.provider}/${ref.id}`;
+	const cached = catalog.get(key);
+	if (cached) return cached;
+
+	const found = ctx.modelRegistry.find(ref.provider, ref.id);
+	if (!found) throw new Error(`orchestrator: ${key} is not in the catalog. Check /login and the model id.`);
+
+	catalog.set(key, found);
+	return found;
+}
+
+export default function orchestrator(pi: ExtensionAPI): void {
+	config = loadConfig(process.cwd(), false);
+	if (!config.enabled) return;
+
+	registerPlanTools(pi, { config: () => config, persist, status: refreshStatus });
+	registerGates(pi, { config: () => config, escalate, warn });
+
+	registerRouter(pi);
+	registerCommands(pi);
+	registerHooks(pi);
 
 	function persist(): void {
-		pi.appendEntry(STATE_ENTRY, getState());
-	}
-
-	/** Swap the tool set only when the phase changed the set itself. */
-	function applyTools(plannerSide: boolean): void {
-		const base = baselineTools ?? pi.getActiveTools();
-		if (base.length > 0) baselineTools = base;
-		if (base.length === 0) return;
-		const next = plannerSide ? plannerToolSet(cfg, base) : executorToolSet(base);
-		const signature = next.join(",");
-		if (signature === appliedTools) return;
-		appliedTools = signature;
-		pi.setActiveTools(next);
+		pi.appendEntry(STATE_ENTRY, state());
 	}
 
 	function statusText(): string {
-		const state = getState();
-		const plannerSide = isPlannerPhase(state.phase) || state.phase === "ready";
-		const head = `orchestrator: ${statusLine(state.phase, state.plan)} · ${activeModelLabel(cfg)}`;
-		const parts = [head];
+		const current = state();
+		const parts = [`orchestrator: ${current.phase}`];
 
-		if (state.plan) parts.push(`plan ${state.plan.path}`);
-		if (state.escalations > 0) parts.push(`escalations ${state.escalations}`);
+		if (current.plan) parts.push(`plan ${current.plan.path}`);
+		if (current.escalations > 0) parts.push(`escalations ${current.escalations}`);
 
-		if (cfg.peakNotice && !plannerSide && hasTimeOfDayPricing(cfg.executor.provider, cfg.executor.id)) {
-			parts.push(deepseekWindow().next);
-		}
+		const role = isPlanning(current.phase) ? config.planner : config.executor;
+		parts.push(`${role.id}:${role.thinking}`);
 		return parts.join(" · ");
 	}
 
 	function refreshStatus(ctx: ExtensionContext): void {
+		const next = statusText();
+		if (next === lastStatus) return;
+
+		lastStatus = next;
 		try {
-			const next = statusText();
-			if (next === lastStatus) return;
-			lastStatus = next;
 			ctx.ui.setStatus(STATUS_KEY, next);
 		} catch {
-			// status is cosmetic; never break a turn over it
-		}
-	}
-
-	function escalate(ctx: ExtensionContext, reason: string, evidence: string): void {
-		const state = getState();
-		if (state.phase !== "executing") return;
-		transition("replanning", reason, { escalations: state.escalations + 1 });
-		persist();
-		refreshStatus(ctx);
-
-		try {
-			pi.sendMessage(
-				{
-					customType: "orchestrator-escalation",
-					display: false,
-					content: [
-						"ORCHESTRATOR: control returned to the planner.",
-						`Reason: ${reason}`,
-						`Evidence:\n${evidence || "(none captured)"}`,
-						state.plan ? `Plan: ${state.plan.path} (hash ${state.plan.hash})` : "",
-						state.plan?.acceptance ? `Frozen acceptance criteria:\n${state.plan.acceptance}` : "",
-						"Revise the plan, then call plan_ready. Do not re-run the same step unchanged.",
-					]
-						.filter((line) => line.length > 0)
-						.join("\n\n"),
-				},
-				{ deliverAs: "steer" },
-			);
-		} catch {
-			// the phase flip alone still routes the next request to the planner
+			// a footer is cosmetic; never fail a turn over it
 		}
 	}
 
 	function warn(ctx: ExtensionContext, message: string): void {
-		try {
-			ctx.ui.notify(message, "info");
-		} catch {
-			// ignore
-		}
+		ctx.ui.notify(message, "warning");
 	}
 
-	registerTools(pi, { cfg: () => cfg, persist, refreshStatus });
-	registerGates(pi, { cfg: () => cfg, escalate, warn });
+	function escalate(ctx: ExtensionContext, reason: string, evidence: string): void {
+		if (state().phase !== "executing") return;
 
-	// ---------------------------------------------------------------- session state
+		transition("replanning", reason, { escalations: state().escalations + 1 });
+		persist();
+		refreshStatus(ctx);
 
-	const entries = (ctx: ExtensionContext): readonly unknown[] => {
-		try {
-			const manager = ctx.sessionManager as unknown as { getEntries?: () => readonly unknown[] };
-			return manager.getEntries?.() ?? [];
-		} catch {
-			return [];
-		}
-	};
+		const plan = state().plan;
+		const lines = [
+			"ORCHESTRATOR: control returned to the planner.",
+			`Reason: ${reason}`,
+			`Evidence:\n${evidence || "(none captured)"}`,
+			plan ? `Plan: ${plan.path} (hash ${plan.hash})` : "",
+			plan?.acceptance ? `Frozen acceptance criteria:\n${plan.acceptance}` : "",
+			"Revise the plan, then call plan_ready. Do not re-run the same step unchanged.",
+		].filter(Boolean);
 
-	pi.on("session_start", async (_event, ctx) => {
-		cfg = loadConfig(ctx.cwd, safeTrusted(ctx));
-		clearModelCache();
-		restoreState(entries(ctx));
-		baselineTools = null;
-		appliedTools = null;
-		lastStatus = "";
+		const message = { customType: "orchestrator-escalation", display: false, content: lines.join("\n\n") };
+		pi.sendMessage(message, { deliverAs: "steer" });
+	}
 
-		// A resumed session can restore the virtual model while the orchestrator is off.
-		// Leaving it there would route every request to the executor with no plan.
+	/** Swap the tool set only when the phase changes it. */
+	function applyTools(): void {
+		const base = baseline ?? pi.getActiveTools();
+		if (base.length === 0) return;
+
+		baseline = base;
+		const phase = state().phase;
+		if (phase === "off") return;
+
+		const next = isPlanning(phase) ? plannerTools(config, base) : executorTools(base);
+		const signature = next.join(",");
+		if (signature === applied) return;
+
+		applied = signature;
+		pi.setActiveTools(next);
+	}
+
+	function registerRouter(pi: ExtensionAPI): void {
+		pi.registerVirtualModel({
+			provider: config.virtual.provider,
+			id: config.virtual.id,
+			name: config.virtual.name,
+			thinkingLevels: ["low", "medium", "high", "xhigh"],
+			contextWindow: config.virtual.contextWindow,
+			maxTokens: config.virtual.maxTokens,
+			route(request, ctx) {
+				const role = isPlanning(state().phase) ? config.planner : config.executor;
+				const level = role.thinking as ModelThinkingLevel;
+				return { model: model(ctx, role), thinkingLevel: level };
+			},
+		});
+	}
+
+	function registerHooks(pi: ExtensionAPI): void {
+		pi.on("session_start", async (_event, ctx) => {
+			config = loadConfig(ctx.cwd, ctx.isProjectTrusted());
+			catalog.clear();
+			restore(entries(ctx));
+			baseline = null;
+			applied = null;
+			lastStatus = "";
+
+			await leaveVirtualModelIfDisarmed(pi, ctx);
+			refreshStatus(ctx);
+		});
+
+		pi.on("model_select", async (_event, ctx) => {
+			lastStatus = "";
+			refreshStatus(ctx);
+		});
+
+		pi.on("before_agent_start", async (event, ctx) => {
+			if (state().phase === "off") return;
+
+			applyTools();
+			const prompt = promptFor(state().phase, state().plan);
+			const options = (event as unknown as { systemPromptOptions?: { sections?: Record<string, string> } })
+				.systemPromptOptions;
+
+			if (prompt && options?.sections) options.sections.orchestrator = prompt;
+
+			refreshStatus(ctx);
+		});
+	}
+
+	/** A resumed session can restore the virtual model while disarmed. Do not leave it there. */
+	async function leaveVirtualModelIfDisarmed(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 		const selected = ctx.model;
-		if (
-			getState().phase === "off" &&
-			selected &&
-			selected.provider === cfg.virtual.provider &&
-			selected.id === cfg.virtual.id
-		) {
-			try {
-				await pi.setModel(resolveModel(ctx, cfg.executor.provider, cfg.executor.id));
-			} catch {
-				// the router still falls back to the executor, with a notice below
-			}
-		}
-		refreshStatus(ctx);
-	});
+		if (state().phase !== "off" || !selected) return;
+		if (selected.provider !== config.virtual.provider || selected.id !== config.virtual.id) return;
 
-	pi.on("model_select", async (_event, ctx) => {
-		refreshStatus(ctx);
-	});
+		await trySet(pi, ctx, config.executor);
+	}
 
-	// ---------------------------------------------------------------- phase gating
+	function registerCommands(pi: ExtensionAPI): void {
+		const handlers: Record<string, (ctx: ExtensionContext, rest: string) => Promise<void>> = {
+			on: async (ctx) => arm(pi, ctx),
+			plan: async (ctx, rest) => arm(pi, ctx, rest),
+			status: async (ctx) => show(ctx),
+			off: async (ctx) => disarm(pi, ctx),
+			reset: async (ctx) => clear(ctx),
+		};
 
-	pi.on("before_agent_start", async (event, ctx) => {
-		const state = getState();
-		if (state.phase === "off") return;
+		pi.registerCommand("orchestrator", {
+			description: "Phase-routed planner/executor: frontier plans, cheap model executes",
+			handler: async (args, ctx) => {
+				config = loadConfig(ctx.cwd, ctx.isProjectTrusted());
+				catalog.clear();
 
-		applyTools(isPlannerPhase(state.phase) || state.phase === "ready");
+				const raw = (args ?? "").trim();
+				const words = raw.split(/\s+/).filter(Boolean);
+				const verb = words[0] ?? "status";
+				const rest = words.slice(1).join(" ");
+				const handler = handlers[verb];
 
-		const prompt = promptFor(state.phase, state.plan);
-		const options = (event as unknown as { systemPromptOptions?: { sections?: Record<string, string> } })
-			.systemPromptOptions;
-		if (prompt && options?.sections) options.sections.orchestrator = prompt;
-
-		refreshStatus(ctx);
-		return undefined;
-	});
-
-	// ---------------------------------------------------------------- commands
-
-	const usage = [
-		"/orchestrator on        arm: planning phase, planner model first",
-		"/orchestrator plan <t>  arm and send the task",
-		"/orchestrator status    phase, models, plan",
-		"/orchestrator off       stop gating and return to the plain model",
-		"/orchestrator reset     forget the plan and start clean",
-	].join("\n");
-
-	pi.registerCommand("orchestrator", {
-		description: "Phase-routed planner/executor: frontier plans, cheap model executes",
-		handler: async (args, ctx) => {
-			cfg = loadConfig(ctx.cwd, safeTrusted(ctx));
-			clearModelCache();
-			const [verb = "status", ...rest] = (args ?? "").trim().split(/\s+/);
-			const tail = (args ?? "").trim().slice(verb.length).trim();
-
-			if (verb === "on" || verb === "plan") {
-				if (cfg.planner.id === cfg.executor.id && cfg.planner.provider === cfg.executor.provider) {
-					ctx.ui.notify(
-						`orchestrator: planner and executor are the same model (${cfg.planner.id}). A phase split on one model buys nothing - point them at different models in orchestrator.json.`,
-						"error",
-					);
+				if (!handler) {
+					ctx.ui.notify(usage(), "info");
 					return;
 				}
 
-				for (const role of [cfg.planner, cfg.executor]) {
-					const resolved = ctx.modelRegistry.find(role.provider, role.id);
-					if (!resolved) {
-						ctx.ui.notify(
-							`orchestrator: ${role.provider}/${role.id} is not available. Check the provider login or fix orchestrator.json.`,
-							"error",
-						);
-						return;
-					}
-				}
+				await handler(ctx, rest);
+			},
+		});
+	}
 
-				const current = pi.getActiveTools();
-				if (current.length > 0) baselineTools = current;
+	function usable(ctx: ExtensionContext): boolean {
+		const same = config.planner.provider === config.executor.provider && config.planner.id === config.executor.id;
+		if (same) {
+			ctx.ui.notify("orchestrator: planner and executor are the same model, so the split does nothing.", "error");
+			return false;
+		}
 
-				let selected = "";
-				try {
-					const virtual = resolveModel(ctx, cfg.virtual.provider, cfg.virtual.id);
-					const ok = await pi.setModel(virtual);
-					selected = ok ? cfg.virtual.id : "";
-				} catch {
-					selected = "";
-				}
+		for (const role of [config.planner, config.executor]) {
+			if (ctx.modelRegistry.find(role.provider, role.id)) continue;
+			ctx.ui.notify(`orchestrator: ${role.provider}/${role.id} is unavailable. Check /login.`, "error");
+			return false;
+		}
 
-				setState({ phase: "planning" });
-				persist();
-				refreshStatus(ctx);
+		return true;
+	}
 
-				ctx.ui.notify(
-					[
-						`orchestrator armed: planner ${cfg.planner.id}:${cfg.planner.thinking} -> executor ${cfg.executor.id}:${cfg.executor.thinking}`,
-						selected
-							? `model: ${cfg.virtual.provider}/${selected}`
-							: `pick ${cfg.virtual.provider}/${cfg.virtual.id} from /model to activate routing`,
-					].join("\n"),
-					"info",
-				);
+	async function arm(pi: ExtensionAPI, ctx: ExtensionContext, task = ""): Promise<void> {
+		if (!usable(ctx)) return;
 
-				if (verb === "plan") {
-					const task = tail.replace(/^plan\s+/, "").trim();
-					if (!task) {
-						ctx.ui.notify(usage, "info");
-						return;
-					}
-					pi.sendUserMessage(task);
-				}
-				return;
-			}
+		const current = pi.getActiveTools();
+		if (current.length > 0) baseline = current;
 
-			if (verb === "off") {
-				setState({ phase: "off" });
-				persist();
-				if (baselineTools && baselineTools.length > 0) pi.setActiveTools(baselineTools);
-				appliedTools = null;
+		const selected = ctx.modelRegistry.find(config.virtual.provider, config.virtual.id);
+		if (selected) await pi.setModel(selected);
 
-				// Leave the virtual model as well. `command-code/orchestrator` means "always plan
-				// first"; keeping it selected after disarming would route straight to the executor
-				// with no plan, which is exactly the bypass this command is supposed to remove.
-				let released = false;
-				try {
-					released = await pi.setModel(resolveModel(ctx, cfg.executor.provider, cfg.executor.id));
-				} catch {
-					released = false;
-				}
+		transition("planning", "armed");
+		persist();
+		refreshStatus(ctx);
 
-				refreshStatus(ctx);
-				ctx.ui.notify(
-					released
-						? `orchestrator off. Tool gating released; switched to ${cfg.executor.provider}/${cfg.executor.id}.`
-						: "orchestrator off. Tool gating released. Switch off the command-code/orchestrator model with /model.",
-					"info",
-				);
-				return;
-			}
+		const armed = `orchestrator armed: ${config.planner.id} -> ${config.executor.id}`;
+		ctx.ui.notify(task ? armed : `${armed}\nDescribe the task to start planning.`, "info");
 
-			if (verb === "reset") {
-				resetState();
-				persist();
-				refreshStatus(ctx);
-				ctx.ui.notify("orchestrator reset: no plan, no failures, phase off. Plan files on disk are untouched.", "info");
-				return;
-			}
+		if (task) {
+			pi.sendUserMessage(task);
+			return;
+		}
 
-			if (verb === "status" || rest.length === 0) {
-				const state = getState();
-				const lines = [
-					statusText(),
-					`planner:  ${cfg.planner.provider}/${cfg.planner.id}:${cfg.planner.thinking}`,
-					`executor: ${cfg.executor.provider}/${cfg.executor.id}:${cfg.executor.thinking}`,
-					`phase:    ${state.phase}${state.plan ? ` (plan ${state.plan.path}, hash ${state.plan.hash})` : ""}`,
-				];
-				if (state.plan) lines.push(`files:    ${state.plan.files.join(", ")}`);
-				if (state.escalations > 0) lines.push(`escalations: ${state.escalations}`);
-				const recent = state.transitions.slice(-4).map((t) => `${t.from} -> ${t.to}: ${t.reason}`);
-				if (recent.length > 0) lines.push("transitions:", ...recent.map((line) => `  ${line}`));
-				const window = deepseekWindow();
-				lines.push(`executor billing: ${window.peak ? "PEAK (full price)" : "off-peak (half price)"} - ${window.next}`);
-				lines.push("", usage);
-				ctx.ui.notify(lines.join("\n"), "info");
-				return;
-			}
+		if (!selected) tellToPick(ctx);
+	}
 
-			ctx.ui.notify(`unknown subcommand "${verb}"\n\n${usage}`, "info");
-		},
-	});
+	async function disarm(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+		transition("off", "disarmed");
+		persist();
+
+		if (baseline?.length) pi.setActiveTools(baseline);
+		applied = null;
+
+		// Leaving the virtual model selected would mean "answer without a plan", which is the
+		// bypass this command exists to remove.
+		const released = await releaseModel(ctx);
+		refreshStatus(ctx);
+
+		ctx.ui.notify(
+			released
+				? `orchestrator off. Switched to ${config.executor.provider}/${config.executor.id}.`
+				: "orchestrator off. Switch off the orchestrator model with /model.",
+			"info",
+		);
+	}
+
+	async function releaseModel(ctx: ExtensionContext): Promise<boolean> {
+		try {
+			return await pi.setModel(model(ctx, config.executor));
+		} catch {
+			return false;
+		}
+	}
+
+	function show(ctx: ExtensionContext): void {
+		const current = state();
+		const lines = [
+			statusText(),
+			`planner:  ${config.planner.provider}/${config.planner.id}:${config.planner.thinking}`,
+			`executor: ${config.executor.provider}/${config.executor.id}:${config.executor.thinking}`,
+			`phase:    ${current.phase}`,
+			current.plan ? `plan:     ${current.plan.path} (${current.plan.hash})` : "plan:     none",
+			current.plan ? `files:    ${current.plan.files.join(", ")}` : "",
+			...current.transitions.slice(-4).map((item) => `move:     ${item.from} -> ${item.to}: ${item.reason}`),
+			"",
+			usage(),
+		].filter((line) => line !== "");
+
+		ctx.ui.notify(lines.join("\n"), "info");
+	}
+
+	function clear(ctx: ExtensionContext): void {
+		reset();
+		persist();
+		lastStatus = "";
+		refreshStatus(ctx);
+		ctx.ui.notify("orchestrator reset: no plan, no failures, phase off. Plan files on disk are untouched.", "info");
+	}
 }
 
-function safeTrusted(ctx: ExtensionContext): boolean {
+async function trySet(pi: ExtensionAPI, ctx: ExtensionContext, ref: ModelRef): Promise<boolean> {
 	try {
-		return ctx.isProjectTrusted();
+		const found = ctx.modelRegistry.find(ref.provider, ref.id);
+		return found ? await pi.setModel(found) : false;
 	} catch {
 		return false;
 	}
+}
+
+function tellToPick(ctx: ExtensionContext): void {
+	const target = `${config.virtual.provider}/${config.virtual.id}`;
+	ctx.ui.notify(`Pick ${target} from /model to activate routing.`, "info");
+}
+
+function entries(ctx: ExtensionContext): readonly unknown[] {
+	const manager = ctx.sessionManager as unknown as { getEntries?: () => readonly unknown[] };
+	return manager.getEntries?.() ?? [];
+}
+
+function usage(): string {
+	return [
+		"/orchestrator on        arm: planning phase first",
+		"/orchestrator plan <t>  arm and send the task",
+		"/orchestrator status    phase, models, plan, transitions",
+		"/orchestrator off       disarm and leave the virtual model",
+		"/orchestrator reset     forget the plan and failures",
+		`config: ${agentDir()}/orchestrator.json`,
+	].join("\n");
 }
