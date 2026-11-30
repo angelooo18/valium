@@ -1,0 +1,40 @@
+{
+  "enabled": true,
+  "virtual": {
+    "provider": "command-code",
+    "id": "orchestrator",
+    "name": "Orchestrator",
+    "contextWindow": 1000000,
+    "maxTokens": 32768
+  },
+  "planner": {
+    "provider": "command-code",
+    "id": "google/gemini-4-neon",
+    "thinking": "high"
+  },
+  "executor": {
+    "provider": "command-code",
+    "id": "deepseek/deepseek-v4.1-flash",
+    "thinking": "medium"
+  },
+  "planDir": ".pi/plans",
+  "minPlanChars": 400,
+  "minPlanLines": 8,
+  "requiredSections": ["Goal", "Approach", "Files", "Verification", "Replan triggers"],
+  "planningTools": [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "deepseek_search",
+    "deepseek_fetch",
+    "subagent",
+    "subagents_list",
+    "subagent_limits",
+    "permissions_status"
+  ],
+  "repeatFailure": 2,
+  "planDrift": "warn",
+  "verifierAgent": null,
+  "peakNotice": true
+}

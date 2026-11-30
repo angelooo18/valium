@@ -1,0 +1,76 @@
+{
+  "name": "valium",
+  "version": "1.1.0",
+  "description": "VALIUM \u2014 one pi package for the whole stack: a phase-routed planner/executor (Command Code), tmux subagents, observational memory, browser, search, permissions, limits, and Mermaid.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Angelo Lorenzoni",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/angelooo18/valium.git"
+  },
+  "homepage": "https://github.com/angelooo18/valium#readme",
+  "bugs": {
+    "url": "https://github.com/angelooo18/valium/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "valium",
+    "pi",
+    "orchestrator",
+    "planner",
+    "executor",
+    "virtual-model",
+    "command-code",
+    "deepseek",
+    "subagents",
+    "browser",
+    "mermaid",
+    "observational-memory"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./vendor/pi-interactive-subagents/pi-extension/subagents/index.ts",
+      "./extensions/orchestrator/index.ts",
+      "./extensions/subagent-limits.ts",
+      "./extensions/permissions.ts",
+      "./extensions/deepseek-search.ts",
+      "./extensions/browser/index.ts",
+      "./vendor/pi-observational-memory/src/index.ts",
+      "./vendor/mermaid/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "dependencies": {
+    "@mermaid-js/mermaid-cli": "^12.0.0",
+    "playwright": "^1.64.1",
+    "puppeteer": "^25.0.0",
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^0.74.0",
+    "@earendil-works/pi-ai": "^0.74.0",
+    "@earendil-works/pi-coding-agent": "^0.74.0",
+    "@earendil-works/pi-tui": "^0.74.0",
+    "@types/node": "^22.0.0",
+    "typebox": "^1.1.38",
+    "typescript": "^5.6.0",
+    "vitest": "^4.1.5"
+  },
+  "scripts": {
+    "setup": "bash scripts/setup.sh",
+    "test": "cd vendor/pi-observational-memory && npx vitest run",
+    "typecheck": "npm run typecheck:om && npm run typecheck:extensions",
+    "typecheck:om": "cd vendor/pi-observational-memory && npx tsc --noEmit",
+    "typecheck:extensions": "npx tsc --noEmit -p tsconfig.json"
+  }
+}
