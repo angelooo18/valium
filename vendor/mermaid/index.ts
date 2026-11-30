@@ -21,6 +21,7 @@ import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { isExtraEnabled } from "../../extensions/valium-config.js"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -188,6 +189,7 @@ function formatBytes(bytes: number): string {
 }
 
 export default function mermaidExtension(pi: ExtensionAPI) {
+  if (!isExtraEnabled("mermaid")) return
   pi.registerTool({
     name: "render_mermaid",
     label: "Render Mermaid",

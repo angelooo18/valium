@@ -36,6 +36,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isExtraEnabled } from "../valium-config.js";
 import { Type } from "typebox";
 import {
   chromium,
@@ -150,6 +151,7 @@ function serialize<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export default function browserExtension(pi: ExtensionAPI) {
+  if (!isExtraEnabled("browser")) return;
   registerForSubagents();
 
   let context: BrowserContext | null = null;

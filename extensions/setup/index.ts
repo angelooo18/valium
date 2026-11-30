@@ -14,15 +14,26 @@
  * and an agent override is only overwritten when it carries the `valium-managed` marker.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	commandCodeKeyPresent,
+	deepseekKeyPresent,
+	loadValiumConfig,
+	resolveWebBackend,
+	saveValiumConfig,
+	type ExtraName,
+	type ValiumConfig,
+} from "../valium-config.js";
 
-const AGENTS = ["scout", "researcher", "vision", "browser", "worker", "verifier"] as const;
+const BASE_AGENTS = ["scout", "worker", "verifier", "vision"] as const;
+const EXTRA_AGENTS = ["researcher", "browser"] as const;
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 const BUNDLED_AGENTS = fileURLToPath(new URL("../../agents/", import.meta.url));
+const EXTRA_AGENTS_DIR = fileURLToPath(new URL("../../extras/agents/", import.meta.url));
 const PACKAGE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 type Level = (typeof LEVELS)[number];
@@ -151,38 +162,6 @@ function isManaged(path: string): boolean {
 	}
 }
 
-// ------------------------------------------------------------------ doctor
-
-async function doctor(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string> {
-	const lines: string[] = ["VALIUM prerequisites"];
-
-	const canVirtual = typeof (pi as unknown as { registerVirtualModel?: unknown }).registerVirtualModel === "function";
-	lines.push(`${canVirtual ? "OK  " : "FAIL"} pi supports virtual models (needs pi >= 1.4)`);
-
-	try {
-		const result = await pi.exec("tmux", ["-V"], { timeout: 5000 });
-		lines.push(result.code === 0 ? `OK   tmux ${result.stdout.trim()}` : "FAIL tmux not runnable (subagents need it)");
-	} catch {
-		lines.push("FAIL tmux not found (subagents need it)");
-	}
-
-	for (const dep of ["playwright", "puppeteer", "sharp"]) {
-		const present = existsSync(join(PACKAGE_ROOT, "node_modules", dep));
-		lines.push(`${present ? "OK  " : "FAIL"} ${dep} ${present ? "installed" : "missing - run scripts/setup.sh"}`);
-	}
-
-	const choices = modelChoices(ctx);
-	const providers = uniq(choices.map((choice) => choice.provider));
-	lines.push(`${providers.length > 0 ? "OK  " : "FAIL"} providers with credentials: ${providers.join(", ") || "none - run /login"}`);
-
-	const orchestratorCfg = readJson(join(agentDir(), "orchestrator.json"));
-	const provider = typeof orchestratorCfg.planner === "object" && orchestratorCfg.planner ? (orchestratorCfg.planner as { provider?: string }).provider : undefined;
-	if (provider && !providers.includes(provider)) {
-		lines.push(`WARN orchestrator planner provider "${provider}" has no credentials`);
-	}
-	return lines.join("\n");
-}
-
 // ------------------------------------------------------------------ setup
 
 async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
@@ -197,7 +176,6 @@ async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 		return;
 	}
 
-	ctx.ui.notify(await doctor(pi, ctx), "info");
 	const proceed = await ctx.ui.confirm("VALIUM setup", "Configure orchestrator, memory and subagent models now?");
 	if (!proceed) {
 		ctx.ui.notify("Nothing written.", "info");
@@ -233,10 +211,20 @@ async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 		memoryThinking = level;
 	}
 
+	if (memoryModel.provider === planner.provider && memoryModel.id === planner.id) {
+		const proceed = await ctx.ui.confirm(
+			"Frontier model for memory",
+			"The memory observer would run on the planner model. Memory is distilled on every turn, so this raises frontier usage without the phase split limiting it. Continue?",
+		);
+		if (!proceed) return void ctx.ui.notify("Setup cancelled. Nothing written.", "info");
+	}
+
 	// 4. Subagents ------------------------------------------------------------
 	const subagentKeep = await ctx.ui.confirm(
 		"Subagent models",
-		`Point all ${AGENTS.length} bundled agents (${AGENTS.join(", ")}) at one model?\nChoose No to leave their frontmatter as is.`,
+		`Point all bundled agents (${agentSources()
+			.map((entry) => entry.name)
+			.join(", ")}) at one model?\nChoose No to leave their frontmatter as is.`,
 	);
 	let subagentModel: ModelChoice | undefined;
 	let subagentThinking: Level = "medium";
@@ -303,10 +291,8 @@ async function setup(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 
 	if (subagentModel) {
 		let count = 0;
-		for (const agent of AGENTS) {
-			const source = join(BUNDLED_AGENTS, `${agent}.md`);
-			const target = join(agentDirPath, "agents", `${agent}.md`);
-			if (!existsSync(source)) continue;
+		for (const { name, source } of agentSources()) {
+			const target = join(agentDirPath, "agents", `${name}.md`);
 			if (!isManaged(target)) continue; // never clobber a hand-written override
 			writeFileAtomic(target, rewriteAgent(readFileSync(source, "utf-8"), subagentModel.id, subagentThinking));
 			count += 1;
@@ -345,10 +331,9 @@ function show(pi: ExtensionAPI, ctx: ExtensionContext): void {
 		`memory    ${fmt(om?.models?.observer)}`,
 	];
 
-	for (const agent of AGENTS) {
-		const override = join(agentDir(), "agents", `${agent}.md`);
-		const bundled = join(BUNDLED_AGENTS, `${agent}.md`);
-		const path = existsSync(override) ? override : bundled;
+	for (const { name, source } of agentSources()) {
+		const override = join(agentDir(), "agents", `${name}.md`);
+		const path = existsSync(override) ? override : source;
 		let model = "(frontmatter default)";
 		try {
 			const head = readFileSync(path, "utf-8").slice(0, 2000);
@@ -356,26 +341,180 @@ function show(pi: ExtensionAPI, ctx: ExtensionContext): void {
 		} catch {
 			// keep the default label
 		}
-		lines.push(`${agent.padEnd(10)}${model}${existsSync(override) ? " (override)" : ""}`);
+		lines.push(`${name.padEnd(10)}${model}${existsSync(override) ? " (override)" : ""}`);
 	}
 	lines.push("", `config: ${join(agentDir(), "orchestrator.json")}`);
 	ctx.ui.notify(lines.join("\n"), "info");
+}
+
+
+/** Every agent definition this package can install: base roster plus the extras. */
+function agentSources(): Array<{ name: string; source: string }> {
+	const out: Array<{ name: string; source: string }> = [];
+	for (const name of [...BASE_AGENTS, ...EXTRA_AGENTS]) {
+		for (const dir of [BUNDLED_AGENTS, EXTRA_AGENTS_DIR]) {
+			const source = join(dir, `${name}.md`);
+			if (existsSync(source)) {
+				out.push({ name, source });
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+// ------------------------------------------------------------------ extras
+
+const EXTRAS: Record<string, ExtraName> = {
+	"web-search": "webSearch",
+	websearch: "webSearch",
+	search: "webSearch",
+	mermaid: "mermaid",
+	browser: "browser",
+};
+
+/** Agent definitions that only make sense when their extra is on. */
+const EXTRA_AGENT: Partial<Record<ExtraName, string>> = {
+	webSearch: "researcher",
+	browser: "browser",
+};
+
+function extrasReport(): string {
+	const cfg = loadValiumConfig();
+	const web = cfg.extras.webSearch;
+	const backend = resolveWebBackend();
+	const enabled = (value: boolean | "auto"): string =>
+		value === "auto" ? "auto (on when a key is configured)" : value ? "on" : "off";
+
+	return [
+		"Optional capabilities:",
+		`  web-search  ${enabled(web.enabled)} · backend ${web.backend} · ${backend ? `active: ${backend}` : "inactive"}`,
+		`              model ${web.model ?? "(not set)"}`,
+		`  mermaid     ${enabled(cfg.extras.mermaid)}`,
+		`  browser     ${enabled(cfg.extras.browser)}`,
+		"",
+		`Command Code key: ${commandCodeKeyPresent() ? "configured" : "missing - /login command-code"}`,
+		`DeepSeek key:     ${deepseekKeyPresent() ? "configured" : "missing"}`,
+		"",
+		"Commands:",
+		"  /valium extras <name> on|off|auto          toggle",
+		"  /valium extras web-search backend <auto|commandcode|deepseek>",
+		"  /valium extras web-search model <provider/id>",
+		"Then /reload.",
+	].join("\n");
+}
+
+/** Agent definitions that only exist while their extra is on. */
+function installExtraAgent(name: string, enable: boolean, backend?: "commandcode" | "deepseek"): void {
+	const target = join(agentDir(), "agents", `${name}.md`);
+	if (!enable) {
+		if (existsSync(target) && isManaged(target)) unlinkSync(target);
+		return;
+	}
+	const variant = name === "researcher" && backend === "deepseek" ? "researcher.deepseek" : name;
+	const source = join(EXTRA_AGENTS_DIR, `${variant}.md`);
+	if (!existsSync(source)) return;
+	if (!isManaged(target)) return; // hand-written override wins
+	writeFileAtomic(target, readFileSync(source, "utf-8"));
+}
+
+async function extrasCommand(ctx: ExtensionContext, argv: readonly string[]): Promise<void> {
+	const cfg: ValiumConfig = loadValiumConfig();
+	const key = (argv[0] ?? "").toLowerCase();
+	const action = (argv[1] ?? "").toLowerCase();
+	const value = argv[2];
+
+	if (!key) {
+		ctx.ui.notify(extrasReport(), "info");
+		return;
+	}
+
+	const name = EXTRAS[key];
+	if (!name) {
+		ctx.ui.notify(`Unknown extra "${key}".\n\n${extrasReport()}`, "info");
+		return;
+	}
+
+	if (name === "webSearch") {
+		const web = cfg.extras.webSearch;
+		if (action === "backend") {
+			if (value !== "auto" && value !== "commandcode" && value !== "deepseek") {
+				ctx.ui.notify("Usage: /valium extras web-search backend <auto|commandcode|deepseek>", "info");
+				return;
+			}
+			web.backend = value;
+		} else if (action === "model") {
+			if (!value) {
+				ctx.ui.notify("Usage: /valium extras web-search model <provider/id>", "info");
+				return;
+			}
+			web.model = value;
+		} else if (action === "on" || action === "off" || action === "auto") {
+			web.enabled = action === "auto" ? "auto" : action === "on";
+		} else {
+			ctx.ui.notify(`Usage: /valium extras web-search <on|off|auto|backend|model>\n\n${extrasReport()}`, "info");
+			return;
+		}
+	} else if (action === "on" || action === "off") {
+		cfg.extras[name] = action === "on";
+	} else {
+		ctx.ui.notify(`Usage: /valium extras ${key} <on|off>`, "info");
+		return;
+	}
+
+	saveValiumConfig(cfg);
+
+	const backend = resolveWebBackend();
+	if (name === "webSearch") {
+		installExtraAgent("researcher", backend !== null, backend ?? undefined);
+	} else if (name === "browser" && EXTRA_AGENT.browser) {
+		installExtraAgent(EXTRA_AGENT.browser, cfg.extras.browser);
+	}
+
+	const deps: Record<string, string> = {
+		mermaid: "npm install @mermaid-js/mermaid-cli puppeteer sharp",
+		browser: "npm install playwright && npx playwright install chromium",
+		webSearch: "",
+	};
+	const enabledNow = name === "webSearch" ? cfg.extras.webSearch.enabled !== false : Boolean(cfg.extras[name]);
+	const needed = enabledNow ? deps[name] : "";
+	const missingKey =
+		name === "webSearch" && enabledNow && resolveWebBackend() === null
+			? "No usable key for this backend. Run /login command-code, or switch with: /valium extras web-search backend deepseek"
+			: "";
+
+	ctx.ui.notify(
+		[
+			`${key}: ${
+				name === "webSearch" && (action === "backend" || action === "model") ? `${action} ${value}` : action
+			}`,
+			extrasReport(),
+			needed ? `Dependencies (run in the VALIUM package): ${needed}` : "",
+			missingKey,
+			"Run /reload to apply extension changes.",
+		]
+			.filter((line) => line.length > 0)
+			.join("\n"),
+		"info",
+	);
 }
 
 export default function valiumSetup(pi: ExtensionAPI): void {
 	pi.registerCommand("valium", {
 		description: "VALIUM setup: choose orchestrator, memory and subagent models",
 		handler: async (args, ctx) => {
-			const verb = (args ?? "").trim().split(/\s+/)[0] ?? "setup";
+			const words = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			const verb = words[0] ?? "setup";
 			if (verb === "show" || verb === "status") return show(pi, ctx);
-			if (verb === "doctor") return void ctx.ui.notify(await doctor(pi, ctx), "info");
-			if (verb === "setup" || verb === "") return setup(pi, ctx);
+			if (verb === "extras") return extrasCommand(ctx, words.slice(1));
+			if (verb === "setup") return setup(pi, ctx);
 			ctx.ui.notify(
 				[
-					"usage: /valium [setup|doctor|show]",
-					"  setup   choose planner, executor, memory and subagent models",
-					"  doctor  check prerequisites (pi version, tmux, deps, provider logins)",
-					"  show    print the effective model configuration",
+					"usage: /valium [setup|show|extras]",
+					"  setup                     choose planner, executor, memory and subagent models",
+					"  show                      print the effective model configuration",
+					"  extras                    list optional capabilities",
+					"  extras <name> <on|off|auto>  toggle web-search, mermaid or browser",
 				].join("\n"),
 				"info",
 			);

@@ -31,7 +31,7 @@ import { registerGates } from "./gates.js";
 import { executorToolSet, plannerToolSet, promptFor, statusLine } from "./phase.js";
 import { deepseekWindow, hasTimeOfDayPricing } from "./rate.js";
 import { activeModelLabel, clearModelCache, registerRouter, resolveModel } from "./router.js";
-import { getState, isPlannerPhase, resetState, restoreState, setState, STATE_ENTRY } from "./state.js";
+import { getState, isPlannerPhase, resetState, restoreState, setState, transition, STATE_ENTRY } from "./state.js";
 import { registerTools } from "./tools.js";
 
 const STATUS_KEY = "orchestrator";
@@ -76,7 +76,7 @@ export default function orchestrator(pi: ExtensionAPI): void {
 	function escalate(ctx: ExtensionContext, reason: string, evidence: string): void {
 		const state = getState();
 		if (state.phase !== "executing") return;
-		setState({ phase: "replanning", escalations: state.escalations + 1 });
+		transition("replanning", reason, { escalations: state.escalations + 1 });
 		persist();
 		refreshStatus(ctx);
 
@@ -263,6 +263,8 @@ export default function orchestrator(pi: ExtensionAPI): void {
 				];
 				if (state.plan) lines.push(`files:    ${state.plan.files.join(", ")}`);
 				if (state.escalations > 0) lines.push(`escalations: ${state.escalations}`);
+				const recent = state.transitions.slice(-4).map((t) => `${t.from} -> ${t.to}: ${t.reason}`);
+				if (recent.length > 0) lines.push("transitions:", ...recent.map((line) => `  ${line}`));
 				const window = deepseekWindow();
 				lines.push(`executor billing: ${window.peak ? "PEAK (full price)" : "off-peak (half price)"} - ${window.next}`);
 				lines.push("", usage);

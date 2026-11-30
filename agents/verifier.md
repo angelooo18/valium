@@ -1,9 +1,7 @@
 ---
 name: verifier
 description: Independent verifier — runs the tests and repro itself, inspects the actual diff, and returns PASS/FAIL with evidence. Read-only; never edits.
-tools: read, grep, find, ls, bash, browser_goto, browser_eval, browser_console, browser_network, browser_click, browser_fill, browser_screenshot, browser_close, permissions_status
-model: deepseek/deepseek-flash
-thinking: high
+tools: read, grep, find, ls, bash, permissions_status
 system-prompt: append
 auto-exit: true
 ---

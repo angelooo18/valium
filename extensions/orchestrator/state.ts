@@ -30,17 +30,27 @@ export interface Failure {
 	lastTs: number;
 }
 
+export interface Transition {
+	at: number;
+	from: Phase;
+	to: Phase;
+	/** Why control moved. This is what makes frontier usage attributable. */
+	reason: string;
+}
+
 export interface OrchestratorState {
 	phase: Phase;
 	plan: PlanRecord | null;
 	/** How many times control went back to the planner. */
 	escalations: number;
 	failures: Failure[];
+	/** The last 20 phase changes, newest last. */
+	transitions: Transition[];
 	updatedAt: number;
 }
 
 export function emptyState(): OrchestratorState {
-	return { phase: "off", plan: null, escalations: 0, failures: [], updatedAt: Date.now() };
+	return { phase: "off", plan: null, escalations: 0, failures: [], transitions: [], updatedAt: Date.now() };
 }
 
 let current: OrchestratorState = emptyState();
@@ -51,6 +61,16 @@ export function getState(): OrchestratorState {
 
 export function setState(patch: Partial<OrchestratorState>): OrchestratorState {
 	current = { ...current, ...patch, updatedAt: Date.now() };
+	return current;
+}
+
+/** Move to a phase and record why. The ledger is what makes frontier spend explicable. */
+export function transition(to: Phase, reason: string, patch: Partial<OrchestratorState> = {}): OrchestratorState {
+	const from = current.phase;
+	current = { ...current, ...patch, phase: to, updatedAt: Date.now() };
+	if (from !== to) {
+		current.transitions = [...current.transitions, { at: Date.now(), from, to, reason }].slice(-20);
+	}
 	return current;
 }
 
@@ -93,6 +113,7 @@ export function restoreState(entries: readonly unknown[]): OrchestratorState {
 			plan: data.plan ?? null,
 			escalations: typeof data.escalations === "number" ? data.escalations : 0,
 			failures: Array.isArray(data.failures) ? data.failures.slice(-32) : [],
+			transitions: Array.isArray(data.transitions) ? data.transitions.slice(-20) : [],
 			updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : Date.now(),
 		};
 		return current;

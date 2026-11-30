@@ -1,6 +1,6 @@
 {
   "name": "valium",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "VALIUM \u2014 one pi package for the whole stack: a phase-routed planner/executor (Command Code), tmux subagents, observational memory, browser, search, permissions, limits, and Mermaid.",
   "type": "module",
   "license": "MIT",
@@ -37,6 +37,7 @@
       "./extensions/orchestrator/index.ts",
       "./extensions/subagent-limits.ts",
       "./extensions/permissions.ts",
+      "./extensions/web.ts",
       "./extensions/deepseek-search.ts",
       "./extensions/browser/index.ts",
       "./vendor/pi-observational-memory/src/index.ts",
@@ -49,12 +50,6 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
-  },
-  "dependencies": {
-    "@mermaid-js/mermaid-cli": "^12.0.0",
-    "playwright": "^1.64.1",
-    "puppeteer": "^25.0.0",
-    "sharp": "^0.34.5"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "^0.74.0",
@@ -72,5 +67,11 @@
     "typecheck": "npm run typecheck:om && npm run typecheck:extensions",
     "typecheck:om": "cd vendor/pi-observational-memory && npx tsc --noEmit",
     "typecheck:extensions": "npx tsc --noEmit -p tsconfig.json"
+  },
+  "optionalDependencies": {
+    "@mermaid-js/mermaid-cli": "^12.0.0",
+    "playwright": "^1.64.1",
+    "puppeteer": "^25.0.0",
+    "sharp": "^0.34.5"
   }
 }

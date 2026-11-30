@@ -2,8 +2,6 @@
 name: vision
 description: Image analyst — reads screenshots, diagrams, and charts (OCR, UI critique, visual diff)
 tools: read, ls, find, bash, permissions_status
-model: deepseek/deepseek-flash
-thinking: high
 system-prompt: append
 auto-exit: true
 ---

@@ -1,9 +1,7 @@
 ---
 name: browser
 description: Browser debugger and auditor — drives a free local headless Chromium (Playwright) to inspect console, network, storage, DOM, and screenshots
-tools: browser_goto, browser_eval, browser_console, browser_network, browser_fill, browser_click, browser_screenshot, browser_close, read, grep, find, ls, bash, deepseek_search, deepseek_fetch, permissions_status
-model: deepseek/deepseek-flash
-thinking: high
+tools: browser_goto, browser_eval, browser_console, browser_network, browser_fill, browser_click, browser_screenshot, browser_close, read, grep, find, ls, bash, permissions_status
 system-prompt: append
 auto-exit: true
 ---

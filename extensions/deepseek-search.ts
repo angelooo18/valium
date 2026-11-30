@@ -28,6 +28,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { resolveWebBackend } from "./valium-config.js";
 
 const BASE_URL = "https://api.deepseek.com";
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -302,6 +303,7 @@ function saveFullOutput(content: string): string {
 // ---------------------------------------------------------------------------
 
 export default function deepseekSearchExtension(pi: ExtensionAPI): void {
+	if (resolveWebBackend() !== "deepseek") return;
 	registerForSubagents();
 	// Re-run once every extension has loaded: the subagent registry is published
 	// by another extension whose load order we do not control.

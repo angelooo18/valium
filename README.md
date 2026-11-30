@@ -15,11 +15,13 @@ run both — the tools would register twice.
 
 - [pi.dev](https://pi.dev) 1.4 or newer (virtual models are required by the orchestrator)
 - `tmux` for interactive subagents
-- A Command Code account for the orchestrator (Goat plan or higher — the Provider API is not
-  included in the $1 Go plan)
-- A DeepSeek account/API key for web search and the bundled agent roster (`/login`, or
-  `DEEPSEEK_API_KEY`)
+- A Command Code account for the orchestrator (GOAT plan or higher — the Provider API is not
+  included in the $1 Go plan). Any provider works; Command Code just happens to serve a
+  frontier and a cheap model under one key.
 - `git` for the git install; Node.js 22.19+ (ships with pi)
+
+Nothing else is required. Web search, Mermaid and the browser are **optional extras that are off
+until you enable them**, and no bundled file pins a provider or a model.
 
 ## Install
 
@@ -51,8 +53,7 @@ Then in pi:
 
 `/valium setup` is the whole configuration step: it writes `orchestrator.json`, the
 `observational-memory.models` block in `settings.json`, and one managed agent override per
-bundled agent. No file needs hand-editing. `/valium doctor` checks prerequisites, `/valium show`
-prints the effective model map.
+bundled agent. No file needs hand-editing. `/valium show` prints the effective model map.
 
 `scripts/setup.sh` (run before `/valium setup`) installs production deps, downloads the
 Playwright Chromium and the Puppeteer Chrome used by Mermaid, and copies `AGENTS.md`,
@@ -63,15 +64,17 @@ state.
 
 ## First run, in full
 
-1. **Prerequisites** — pi ≥ 1.4, `tmux`, Node 22.19+, and the npm deps installed by
-   `scripts/setup.sh`. `/valium doctor` verifies all of it and names what is missing.
+1. **Prerequisites** — pi ≥ 1.4, `tmux`, Node 22.19+. `scripts/setup.sh` installs only what your
+   enabled extras need (core-only by default).
 2. **Login** — `/login` for each provider you plan to use. The orchestrator needs a provider that
    serves both a frontier and a cheap model (Command Code ships both in one key).
 3. **Choose models** — `/valium setup` asks, in order:
    - planner model + thinking level (frontier; plans and reviews)
    - executor model + thinking level (cheap; does the work) — the same model as the planner is
      rejected, since a phase split on one model buys nothing
-   - memory model + thinking (defaults to the executor; cheap is the point)
+   - memory model + thinking (defaults to the executor; cheap is the point). Choosing the
+     planner model here triggers a warning, because memory is distilled every turn and would
+     raise frontier usage outside the phase split.
    - one model for all bundled agents, or leave their frontmatter alone
    It shows the resulting configuration for confirmation, backs up `settings.json`, and writes
    only what it was told to.
@@ -84,18 +87,20 @@ only those are ever rewritten. Hand-written overrides are left untouched.
 
 | Area | Entry point | Commands / tools |
 |---|---|---|
-| **Setup** | `extensions/setup/index.ts` | `/valium setup\|doctor\|show` |
+| **Setup** | `extensions/setup/index.ts` | `/valium setup\|show\|extras` |
 | **Orchestrator** | `extensions/orchestrator/` | `/orchestrator on\|plan\|status\|off\|reset`, `plan_write`, `plan_ready`, `escalate`, `plan_status` |
 | Subagents | `vendor/pi-interactive-subagents` | `subagent`, `subagent_message`, `subagents_list`, `/subagent` |
-| Limits | `extensions/subagent-limits.ts` | `subagent_limits`; 6 live / 3 per turn / depth 2 |
+| Limits | `extensions/subagent-limits.ts` | `subagent_limits`; 4 live / 4 per turn / depth 2 |
 | Permissions | `extensions/permissions.ts` | `permissions_status`; headless deny + audit |
-| DeepSeek web | `extensions/deepseek-search.ts` | `deepseek_search`, `deepseek_fetch` |
-| Browser | `extensions/browser/index.ts` | `browser_goto`, `browser_eval`, `browser_console`, `browser_network`, `browser_fill`, `browser_click`, `browser_screenshot`, `browser_close`; `/browser on` |
-| Mermaid | `vendor/mermaid` | `render_mermaid` |
+| Web search *(extra)* | `extensions/web.ts` | `web_search`, `web_fetch` — Command Code-native |
+| Web search (alt) | `extensions/deepseek-search.ts` | `deepseek_search`, `deepseek_fetch` — only when that backend is selected |
+| Browser *(extra)* | `extensions/browser/index.ts` | `browser_goto`, `browser_eval`, `browser_console`, `browser_network`, `browser_fill`, `browser_click`, `browser_screenshot`, `browser_close`; `/browser on` |
+| Mermaid *(extra)* | `vendor/mermaid` | `render_mermaid` |
 | Observational memory | `vendor/pi-observational-memory` | `/om`, `/om:status`, `/om:compact`, `/om:consolidate` |
 
-Browser tools and observational memory are opt-in per session (`/browser on`, `/om on`). The
-browser agent enables its own tools automatically.
+Observational memory is opt-in per session (`/om on`). The three extras additionally require
+`/valium extras <name> on` and a `/reload`; until then their extensions return before registering
+anything, so a fresh install carries no provider, no browser engine and no renderer.
 
 ## Two ways to delegate
 
@@ -213,17 +218,66 @@ cheaper work to cheaper models.
 
 ## Agent roster
 
-| Agent | Role | Model |
-|---|---|---|
-| `scout` | Read-only codebase recon | `deepseek/deepseek-flash` |
-| `researcher` | Web research with DeepSeek search/fetch | `deepseek/deepseek-flash` |
-| `vision` | Screenshots, diagrams, OCR, visual diff | `deepseek/deepseek-flash` |
-| `browser` | Playwright browser debugging/audit | `deepseek/deepseek-flash` |
-| `worker` | Implementation, can delegate to scout/researcher/browser | `deepseek/deepseek-flash` |
-| `verifier` | Independent read-only PASS/FAIL verification | `deepseek/deepseek-flash` |
+Four base agents ship enabled. All of them run **the same model with the same capacity** — you
+pick one model once in `/valium setup` and every agent gets it, the way a homogeneous subagent
+swarm behaves. Concurrency is a fixed number (4), not a per-role budget.
 
-Definitions live in `agents/`; a `~/.pi/agent/agents/*.md` with the same name overrides a
-bundled agent.
+| Agent | Role | Tools |
+|---|---|---|
+| `scout` | Read-only codebase recon | `read`, `grep`, `find`, `ls` |
+| `worker` | Implementation; can delegate to scout | `read`, `write`, `edit`, `bash`, `subagent_limits` |
+| `verifier` | Independent read-only PASS/FAIL | `read`, `grep`, `find`, `ls`, `bash` |
+| `vision` | Screenshots, diagrams, OCR, visual diff | `read`, `ls`, `find`, `bash` |
+
+Two more arrive with an extra, because their tools do not exist without it:
+
+| Agent | Enables with | Tools |
+|---|---|---|
+| `researcher` | `/valium extras web-search on` | `deepseek_search`, `deepseek_fetch`, `safe_bash` |
+| `browser` | `/valium extras browser on` | `browser_*` + core |
+
+Base definitions live in `agents/`, extra definitions in `extras/agents/`; `/valium extras`
+copies the latter into `~/.pi/agent/agents/` for you. Any hand-written
+`~/.pi/agent/agents/<name>.md` overrides a bundled agent and is never overwritten.
+
+## Optional extras
+
+| Extra | Default | What it adds | Needs |
+|---|---|---|---|
+| `web-search` | `auto` — on when a key exists | `web_search`, `web_fetch`, the `researcher` agent | a Command Code key (default) or a DeepSeek key |
+| `mermaid` | off | `render_mermaid` | `npm install` in the package (mermaid-cli + puppeteer + sharp) |
+| `browser` | off | `browser_*` tools, the `browser` agent | `npm install` + `npx playwright install chromium` |
+
+```text
+/valium extras                                   # what is on, backend, model
+/valium extras mermaid on                        # write the flag, then /reload
+/valium extras web-search on                     # enable the default backend
+/valium extras web-search backend deepseek       # switch backend
+/valium extras web-search model openai/gpt-5.6-luna
+```
+
+### Web search is the provider's own capability
+
+`web_search` calls the Command Code Provider API's OpenAI Responses endpoint with the built-in
+`web_search` tool, which their docs describe as forwarded to the upstream to accept or refuse.
+No second provider and no extra key: the same credential that runs the models runs the search.
+
+Two consequences worth knowing:
+
+- The **model** matters, because the upstream decides whether to accept the built-in tool. Change
+  it with `/valium extras web-search model <provider/id>`; a 400 from the search call usually
+  means the model refused it.
+- Under `CMD_ZDR=1` the request is refused, because zero-retention mode only allows tools your
+  client executes. The tool says so instead of failing silently.
+
+`web_fetch` is a plain HTTP GET with an HTML-to-text pass. The Provider API documents no fetch
+endpoint, so this extension does not pretend one exists.
+
+DeepSeek stays available as an alternative backend (`backend deepseek`) for anyone already paying
+for it; the `researcher` agent is installed with the tool names of whichever backend is active.
+
+Settings live in `~/.pi/agent/valium.json`. Disabled extras return from their extension factory
+before registering a single tool, so they cost no prompt tokens and no provider dependency.
 
 ## Observational memory
 
@@ -232,9 +286,18 @@ written by a cheap observer and consolidator. Because the orchestrator runs both
 **same session**, the planner's reasoning and the executor's work share one ledger — this is the
 main reason the orchestrator is not built on panes.
 
-Keep memory off inside long-lived subagent panes: their exploration is deliberately compressed
-into the report that comes back, and a second memory root the main session never reads is just
-spend.
+Subagent reports land in that same ledger: results are steered into the main session, and the
+observer reads the session branch, so whatever a pane concluded is remembered by the session that
+asked. That is the point of a pane — the 60 files it read die with the pane, the conclusion does
+not.
+
+Two rules keep frontier usage explicable rather than mysterious:
+
+- The observer and consolidator must not be the planner model. `/valium setup` warns if you try,
+  and it defaults both to the executor for exactly this reason.
+- Panes never load memory at all: children spawn with `--no-extensions`, and the memory extension
+  registers no tools, so it cannot be re-enabled inside a child. No second memory root, no second
+  observer process, no surprise spend.
 
 ## Configuration files
 

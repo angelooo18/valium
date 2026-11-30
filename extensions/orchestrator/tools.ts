@@ -20,7 +20,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import type { OrchestratorConfig } from "./config.js";
 import type { PlanRecord } from "./state.js";
-import { getState, setState } from "./state.js";
+import { getState, setState, transition } from "./state.js";
 
 export interface ToolDeps {
 	cfg: () => OrchestratorConfig;
@@ -134,7 +134,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolDeps): void {
 				acceptance: extractSection(content, "Verification") ?? "",
 				hash: createHash("sha256").update(content).digest("hex").slice(0, 12),
 			};
-			setState({ phase: "ready", plan });
+			transition("ready", `plan "${slug}" written (${chars} chars, ${files.length} files)`, { plan });
 			deps.persist();
 			deps.refreshStatus(ctx);
 
@@ -173,7 +173,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolDeps): void {
 				return text(`Plan file ${plan.path} is missing. Rewrite it with plan_write.`);
 			}
 
-			setState({ phase: "executing" });
+			transition("executing", "plan handed to the executor");
 			deps.persist();
 			deps.refreshStatus(ctx);
 
@@ -211,7 +211,9 @@ export function registerTools(pi: ExtensionAPI, deps: ToolDeps): void {
 			const state = getState();
 			const reason = String(params.reason ?? "").trim();
 			const evidence = String(params.evidence ?? "").trim();
-			setState({ phase: "replanning", escalations: state.escalations + 1 });
+			transition("replanning", reason || "executor asked for a replan", {
+				escalations: state.escalations + 1,
+			});
 			deps.persist();
 			deps.refreshStatus(ctx);
 			return text(
@@ -234,13 +236,20 @@ export function registerTools(pi: ExtensionAPI, deps: ToolDeps): void {
 		defaultActive: false,
 		async execute() {
 			const state = getState();
+			const recent = state.transitions
+				.slice(-3)
+				.map((t) => `${t.from} -> ${t.to}: ${t.reason}`)
+				.join("\n");
 			return text(
 				[
 					`phase: ${state.phase}`,
 					`plan: ${state.plan ? `${state.plan.path} (hash ${state.plan.hash})` : "none"}`,
 					`files: ${state.plan ? state.plan.files.length : 0}`,
 					`escalations: ${state.escalations}`,
-				].join("\n"),
+					recent ? `recent:\n${recent}` : "",
+				]
+					.filter((line) => line.length > 0)
+					.join("\n"),
 				{ state },
 			);
 		},

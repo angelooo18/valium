@@ -1,10 +1,8 @@
 ---
 name: worker
 description: General-purpose implementer — reads, writes, and edits code, with web access and scout/researcher delegation
-tools: read, write, edit, bash, deepseek_search, deepseek_fetch, subagent_limits, permissions_status
+tools: read, write, edit, bash, subagent_limits, permissions_status
 subagent_agents: scout, researcher, browser
-model: deepseek/deepseek-flash
-thinking: high
 system-prompt: append
 auto-exit: true
 ---
